@@ -1,5 +1,10 @@
 # gpupdate
 
+[![CI](https://github.com/daglaroglou/gpupdate/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/daglaroglou/gpupdate/actions/workflows/ci.yml)
+[![Release](https://github.com/daglaroglou/gpupdate/actions/workflows/release.yml/badge.svg)](https://github.com/daglaroglou/gpupdate/actions/workflows/release.yml)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange?logo=rust)](https://www.rust-lang.org/)
+[![Dependabot](https://img.shields.io/badge/dependabot-enabled-025E8C?logo=dependabot&logoColor=white)](https://github.com/daglaroglou/gpupdate/blob/main/.github/dependabot.yml)
+
 A Windows GPU driver updater written in Rust with a clean command-line interface and an interactive terminal UI.
 
 `gpupdate` detects your display adapters, looks up the latest NVIDIA driver for each supported GPU, compares it with the installed driver version, downloads the installer, and can launch it with administrator rights.
@@ -23,18 +28,93 @@ A Windows GPU driver updater written in Rust with a clean command-line interface
 
 ## Build
 
+### Windows
+
 ```powershell
 cargo build --release
 ```
 
 The executable is written to `target\release\gpupdate.exe`.
 
-For development:
+### Linux
+
+```bash
+cargo build --release
+# Binary: target/release/gpupdate
+```
+
+The project compiles and runs its unit tests on Linux, and CI builds Linux artifacts alongside Windows artifacts. Runtime GPU detection, GPU driver lookup, and installer launching currently require Windows (`detect_gpus`, `launch_installer`, and `open_url` return a clear "Windows only" error on other platforms).
+
+### Development checks
+
+The same checks run in CI:
 
 ```powershell
-cargo fmt
-cargo test
-cargo clippy
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-targets --all-features
+cargo doc --locked --no-deps --all-features
+```
+
+Optional local coverage report (Linux/macOS or WSL):
+
+```bash
+cargo install cargo-llvm-cov
+cargo llvm-cov --locked --all-targets --all-features --lcov --output-path lcov.info
+```
+
+## CI, releases, and Dependabot
+
+The repository is automated with GitHub Actions and Dependabot. See [`.github/workflows/README.md`](.github/workflows/README.md) for the full workflow reference.
+
+| Automation | File | Trigger | What it does |
+| --- | --- | --- | --- |
+| **CI** | `.github/workflows/ci.yml` | Pushes to `main`, pull requests to `main`, weekly schedule, manual dispatch | Runs formatting checks, Clippy on Linux and Windows, tests on Linux and Windows with stable Rust and MSRV 1.88.0, rustdoc checks, coverage report, and release builds with downloadable Linux/Windows artifacts and SHA-256 checksums |
+| **Release** | `.github/workflows/release.yml` | Tags matching `v*.*.*`, manual dispatch | Tests and builds both platforms, packages `gpupdate-linux-x86_64.tar.gz` and `gpupdate-windows-x86_64.zip`, generates `SHA256SUMS.txt`, and publishes a GitHub Release with generated notes |
+| **Dependabot** | `.github/dependabot.yml` | Weekly on Mondays (UTC) | Opens grouped pull requests for Cargo and GitHub Actions dependency updates |
+
+### Creating a release
+
+1. Update `version` in `Cargo.toml` and refresh `Cargo.lock`.
+2. Commit the change and push it to `main`.
+3. Tag the commit and push the tag:
+
+   ```powershell
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+
+The release workflow publishes the artifacts and checksums on the GitHub Releases page. Tags containing a hyphen (for example `v0.2.0-beta.1`) are marked as prereleases. Maintainers can also start the workflow manually with a tag name from the Actions tab.
+
+### Build artifacts
+
+Every CI run uploads:
+
+- `gpupdate-windows-x86_64` — `gpupdate-windows-x86_64.zip` and `SHA256SUMS-windows.txt`
+- `gpupdate-linux-x86_64` — `gpupdate-linux-x86_64.tar.gz` and `SHA256SUMS-linux.txt`
+- `coverage-lcov` — `lcov.info` coverage report from Linux
+
+Verify downloads with `Get-FileHash` on Windows or `sha256sum -c SHA256SUMS.txt` on Linux.
+
+## Project layout
+
+```text
+src/
+  main.rs      CLI entry point, commands, and terminal output
+  tui.rs       Interactive terminal UI (ratatui)
+  updater.rs   Check, download, install, and GPU selection logic
+  nvidia.rs    NVIDIA catalog and driver lookup
+  gpu.rs       Windows display adapter detection
+  version.rs   NVIDIA version parsing and comparison
+  models.rs    NVIDIA API response models and decoding helpers
+  error.rs     Error types
+  sysutil.rs   Platform helpers and byte formatting
+.github/
+  dependabot.yml
+  workflows/
+    ci.yml
+    release.yml
+    README.md
 ```
 
 ## Usage
