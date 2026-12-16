@@ -72,6 +72,9 @@ The repository is automated with GitHub Actions and Dependabot. See [`.github/wo
 | **CI** | `.github/workflows/ci.yml` | Pushes to `main`, pull requests to `main`, weekly schedule, manual dispatch | Runs formatting checks, Clippy on Linux and Windows, tests on Linux and Windows with stable Rust and MSRV 1.88.0, rustdoc checks, coverage report, and release builds with downloadable Linux/Windows artifacts and SHA-256 checksums |
 | **Release** | `.github/workflows/release.yml` | Tags matching `v*.*.*`, manual dispatch | Tests and builds both platforms, packages `gpupdate-linux-x86_64.tar.gz` and `gpupdate-windows-x86_64.zip`, generates `SHA256SUMS.txt`, and publishes a GitHub Release with generated notes |
 | **Dependabot** | `.github/dependabot.yml` | Weekly on Mondays (UTC) | Opens grouped pull requests for Cargo and GitHub Actions dependency updates |
+| **Dependabot auto-merge** | `.github/workflows/dependabot-automerge.yml` | Dependabot pull requests targeting `main` | Enables squash auto-merge for minor and patch updates once required CI checks pass; major updates stay manual |
+
+Dependabot auto-merge uses GitHub's native auto-merge feature. It requires **Allow auto-merge** to be enabled in the repository settings and branch protection on `main` with the CI jobs as required status checks. Without required checks, GitHub has nothing to wait for and would merge the pull request immediately. Major version bumps are never auto-merged.
 
 ### Creating a release
 
@@ -113,6 +116,7 @@ src/
   dependabot.yml
   workflows/
     ci.yml
+    dependabot-automerge.yml
     release.yml
     README.md
 ```
