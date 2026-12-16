@@ -9,7 +9,7 @@ updates:
       time: "06:00"
       timezone: "Etc/UTC"
     open-pull-requests-limit: 10
-    versioning-strategy: "increase"
+    versioning-strategy: "auto"
     labels:
       - "dependencies"
       - "rust"
