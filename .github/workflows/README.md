@@ -33,7 +33,7 @@ Pull request runs are cancelled when new commits are pushed to the same PR, whil
 | `coverage` | `ubuntu-latest` | Runs the test suite under `cargo-llvm-cov` and uploads `lcov.info` as the `coverage-lcov` artifact |
 | `build` | `ubuntu-latest`, `windows-latest` | `cargo build --locked --release --all-features`, then packages and uploads platform artifacts |
 
-The test matrix is fail-fast disabled, so a failure on one platform does not hide results from the other. Clippy also runs on both operating systems because the project has `#[cfg(windows)]` and Windows-only runtime paths that Linux alone would not lint.
+The test matrix is fail-fast disabled, so a failure on one platform does not hide results from the other. Clippy also runs on both operating systems because the project has platform-specific GPU detection, installation, and package-manager paths that a single platform would not lint.
 
 ### CI artifacts
 

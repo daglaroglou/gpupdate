@@ -1,7 +1,9 @@
 mod error;
 mod gpu;
+mod linux;
 mod models;
 mod nvidia;
+mod package;
 mod sysutil;
 mod tui;
 mod updater;
@@ -28,7 +30,11 @@ const LONG_ABOUT: &str = "GPU Driver Updater
 
 Detects installed display adapters, looks up the latest NVIDIA driver,
 compares it with the installed version, downloads the installer, and can
-launch it with administrator rights.
+launch it with administrator rights on Windows.
+
+On Linux, GPUs are detected through sysfs/PCI and NVIDIA drivers are installed
+with the distribution package manager (pacman on Arch-based distributions and
+apt on Debian-based distributions).
 
 Run without a command to check for updates, or use `gpupdate ui` for an
 interactive terminal interface.";
@@ -38,9 +44,10 @@ const AFTER_HELP: &str = "Examples:
   gpupdate ui                       Launch the interactive terminal UI
   gpupdate gpus                     List detected GPUs
   gpupdate check --json             Machine-readable status output
-  gpupdate download --gpu 1         Download the latest driver
+  gpupdate download --gpu 1         Download the latest driver (Windows)
   gpupdate install --gpu 1 --yes    Download (if needed) and launch installer
-  gpupdate install --silent --yes   Silent install with UAC elevation";
+  gpupdate install --silent --yes   Silent install with UAC elevation (Windows)
+  gpupdate install --dry-run        Preview the distro package command (Linux)";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -66,9 +73,9 @@ enum Commands {
     /// List detected display adapters
     #[command(alias = "list")]
     Gpus(GpusArgs),
-    /// Download the latest driver for a GPU
+    /// Download and launch the latest driver installer (Windows)
     Download(DownloadArgs),
-    /// Download (if needed) and launch the latest driver installer
+    /// Install the latest driver for a GPU (Linux package or Windows installer)
     Install(InstallArgs),
     /// Launch the interactive terminal UI
     #[command(alias = "tui")]
@@ -107,15 +114,15 @@ struct DownloadArgs {
     #[arg(long)]
     gpu: Option<String>,
 
-    /// Directory to save the installer in [default: Downloads]
+    /// Directory to save the installer in [default: Downloads] (Windows only)
     #[arg(long, short = 'o')]
     output: Option<PathBuf>,
 
-    /// Download again even if the installer already exists
+    /// Download again even if the installer already exists (Windows only)
     #[arg(long, short = 'f')]
     force: bool,
 
-    /// Show what would be downloaded without downloading it
+    /// Preview what would be downloaded (Linux: installed) without doing it
     #[arg(long)]
     dry_run: bool,
 }
@@ -126,19 +133,19 @@ struct InstallArgs {
     #[arg(long)]
     gpu: Option<String>,
 
-    /// Directory to save the installer in [default: Downloads]
+    /// Directory to save the installer in [default: Downloads] (Windows only)
     #[arg(long, short = 'o')]
     output: Option<PathBuf>,
 
-    /// Download the installer again even if it already exists
+    /// Download the installer again even if it already exists (Windows only)
     #[arg(long, short = 'f')]
     force: bool,
 
-    /// Run the installer silently (-s -noreboot)
+    /// Run non-interactively (Windows: -s -noreboot; Linux: noninteractive package install)
     #[arg(long)]
     silent: bool,
 
-    /// Perform a clean installation (adds -clean in silent mode)
+    /// Perform a clean installation (adds -clean in silent mode; Windows only)
     #[arg(long)]
     clean: bool,
 
@@ -146,7 +153,7 @@ struct InstallArgs {
     #[arg(long, short = 'y')]
     yes: bool,
 
-    /// Show what would be downloaded and launched without doing it
+    /// Preview what would be downloaded, installed, or launched without doing it
     #[arg(long)]
     dry_run: bool,
 }
@@ -288,12 +295,11 @@ fn print_status_card(status: &GpuStatus, palette: Palette) {
         palette.dim(format!("[{}]", gpu.vendor.label()))
     );
 
-    let installed = if let Some(norm) = &status.normalized_version {
-        format!("{} ({})", norm, gpu.driver_version)
-    } else if gpu.driver_version.is_empty() {
-        "Unknown".to_string()
-    } else {
-        gpu.driver_version.clone()
+    let installed = match (&status.normalized_version, gpu.driver_version.trim()) {
+        (Some(norm), raw) if raw.is_empty() || norm == raw => norm.clone(),
+        (Some(norm), raw) => format!("{norm} ({raw})"),
+        (None, "") => "Unknown".to_string(),
+        (None, raw) => raw.to_string(),
     };
     let installed_line = match &gpu.driver_date {
         Some(date) if !date.is_empty() => format!("{installed}  •  {date}"),
@@ -328,11 +334,20 @@ fn print_status_card(status: &GpuStatus, palette: Palette) {
                 palette.dim(meta.join("  •  "))
             );
         }
-        println!(
-            "  {} {}",
-            field_label(palette, "Download"),
-            palette.link(&driver.download_url)
-        );
+        if !driver.download_url.trim().is_empty() {
+            println!(
+                "  {} {}",
+                field_label(palette, "Download"),
+                palette.link(&driver.download_url)
+            );
+        } else if let Some(package) = &status.package {
+            println!(
+                "  {} {} ({})",
+                field_label(palette, "Package"),
+                palette.bold(&package.package),
+                package.manager.label()
+            );
+        }
     } else {
         println!(
             "  {} {}",
@@ -352,14 +367,24 @@ fn print_status_card(status: &GpuStatus, palette: Palette) {
 
     match status.status {
         UpdateStatus::UpdateAvailable => {
-            println!(
-                "  {} {}",
-                field_label(palette, "Hint"),
-                palette.cyan(format!(
+            let hint = if cfg!(target_os = "linux") {
+                format!("gpupdate install --gpu {}", gpu.index)
+            } else {
+                format!(
                     "gpupdate install --gpu {}   (or: gpupdate download --gpu {})",
                     gpu.index, gpu.index
-                ))
-            );
+                )
+            };
+            println!("  {} {}", field_label(palette, "Hint"), palette.cyan(hint));
+            if cfg!(target_os = "linux")
+                && let Some(message) = &status.message
+            {
+                println!(
+                    "  {} {}",
+                    field_label(palette, "Details"),
+                    palette.cyan(message)
+                );
+            }
         }
         UpdateStatus::Error | UpdateStatus::Unknown => {
             if let Some(message) = &status.message {
@@ -379,7 +404,15 @@ fn print_status_card(status: &GpuStatus, palette: Palette) {
                 );
             }
         }
-        UpdateStatus::UpToDate => {}
+        UpdateStatus::UpToDate => {
+            if let Some(message) = &status.message {
+                println!(
+                    "  {} {}",
+                    field_label(palette, "Note"),
+                    palette.dim(message)
+                );
+            }
+        }
     }
 }
 
@@ -459,7 +492,13 @@ fn handle_gpus(args: GpusArgs, palette: Palette) -> AppResult<ExitCode> {
         .iter()
         .map(|g| {
             g.normalized_nvidia_version()
-                .map(|v| format!("{v} ({})", g.driver_version).chars().count())
+                .map(|v| {
+                    if g.driver_version.trim().is_empty() || g.driver_version.trim() == v {
+                        v.chars().count()
+                    } else {
+                        format!("{v} ({})", g.driver_version).chars().count()
+                    }
+                })
                 .unwrap_or_else(|| g.driver_version.chars().count())
                 .max(1)
         })
@@ -479,7 +518,13 @@ fn handle_gpus(args: GpusArgs, palette: Palette) -> AppResult<ExitCode> {
     for (gpu, name) in gpus.iter().zip(display_names.iter()) {
         let driver = gpu
             .normalized_nvidia_version()
-            .map(|v| format!("{v} ({})", gpu.driver_version))
+            .map(|v| {
+                if gpu.driver_version.trim().is_empty() || gpu.driver_version.trim() == v {
+                    v
+                } else {
+                    format!("{v} ({})", gpu.driver_version)
+                }
+            })
             .unwrap_or_else(|| {
                 if gpu.driver_version.is_empty() {
                     "-".to_string()
@@ -622,7 +667,12 @@ fn require_driver(status: &GpuStatus) -> AppResult<crate::nvidia::DriverInfo> {
             .clone()
             .unwrap_or_else(|| "no NVIDIA driver lookup result".to_string());
         AppError::msg(format!(
-            "No driver download is available for {}: {detail}",
+            "No {} is available for {}: {detail}",
+            if cfg!(target_os = "linux") {
+                "driver package"
+            } else {
+                "driver download"
+            },
             status.gpu.name
         ))
     })
@@ -663,6 +713,10 @@ fn perform_download(
 }
 
 fn handle_download(args: DownloadArgs, palette: Palette) -> AppResult<ExitCode> {
+    if cfg!(target_os = "linux") {
+        return handle_download_linux(args, palette);
+    }
+
     let statuses = check_gpus(false)?;
     let status = select_gpu(&statuses, args.gpu.as_deref())?;
     let driver = require_driver(status)?;
@@ -730,7 +784,160 @@ fn handle_download(args: DownloadArgs, palette: Palette) -> AppResult<ExitCode> 
     Ok(ExitCode::SUCCESS)
 }
 
+fn handle_download_linux(args: DownloadArgs, palette: Palette) -> AppResult<ExitCode> {
+    if !args.dry_run {
+        return Err(AppError::msg(
+            "On Linux, NVIDIA drivers are installed with the system package manager (pacman or apt). \
+             Use `gpupdate install` instead (or `gpupdate install --dry-run` to preview the package command).",
+        ));
+    }
+
+    let statuses = check_gpus(false)?;
+    let status = select_gpu(&statuses, args.gpu.as_deref())?;
+    let driver = require_driver(status)?;
+    let package = status.package.as_ref().ok_or_else(|| {
+        AppError::msg(format!(
+            "No distribution driver package is available for {}.",
+            status.gpu.name
+        ))
+    })?;
+
+    announce_selected_gpu(status, &statuses, palette);
+    println!("{} {}", palette.bold("GPU:"), status.gpu.name);
+    println!("{} {}", palette.bold("Distro:"), package.distro_name);
+    println!(
+        "{} {} ({})",
+        palette.bold("Package:"),
+        package.package,
+        package.manager.label()
+    );
+    if !package.extra_packages.is_empty() {
+        println!(
+            "{} {}",
+            palette.bold("Extra packages:"),
+            package.extra_packages.join(", ")
+        );
+    }
+    println!("{} {}", palette.bold("Version:"), driver.version);
+    for command in crate::package::command_preview(package) {
+        println!("{} {}", palette.bold("Command:"), command);
+    }
+    println!(
+        "{}",
+        palette.dim("Status: packages are downloaded by the system package manager during install")
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 fn handle_install(args: InstallArgs, palette: Palette) -> AppResult<ExitCode> {
+    if cfg!(target_os = "linux") {
+        handle_install_linux(args, palette)
+    } else {
+        handle_install_windows(args, palette)
+    }
+}
+
+fn handle_install_linux(args: InstallArgs, palette: Palette) -> AppResult<ExitCode> {
+    if args.clean {
+        return Err(AppError::msg(
+            "`--clean` is only supported on Windows (it maps to the NVIDIA installer's -clean flag).",
+        ));
+    }
+
+    let statuses = check_gpus(false)?;
+    let status = select_gpu(&statuses, args.gpu.as_deref())?;
+    announce_selected_gpu(status, &statuses, palette);
+    let driver = require_driver(status)?;
+    let package = status.package.as_ref().ok_or_else(|| {
+        AppError::msg(format!(
+            "No distribution driver package is available for {}.",
+            status.gpu.name
+        ))
+    })?;
+
+    if args.dry_run {
+        println!("{} {}", palette.bold("GPU:"), status.gpu.name);
+        println!("{} {}", palette.bold("Distro:"), package.distro_name);
+        println!(
+            "{} {} ({})",
+            palette.bold("Package:"),
+            package.package,
+            package.manager.label()
+        );
+        if !package.extra_packages.is_empty() {
+            println!(
+                "{} {}",
+                palette.bold("Extra packages:"),
+                package.extra_packages.join(", ")
+            );
+        }
+        println!("{} {}", palette.bold("Version:"), driver.version);
+        for command in crate::package::command_preview(package) {
+            println!("{} {}", palette.bold("Command:"), command);
+        }
+        if status.status == UpdateStatus::UpdateAvailable {
+            println!(
+                "{}",
+                palette.dim("Status: update available; would install package")
+            );
+        } else {
+            println!("{}", palette.dim("Status: would install/reinstall package"));
+        }
+        if args.silent {
+            println!(
+                "{}",
+                palette.dim(
+                    "Mode: non-interactive package install (DEBIAN_FRONTEND=noninteractive on apt)"
+                )
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if !args.yes {
+        if !std::io::stdin().is_terminal() {
+            return Err(AppError::msg(
+                "Refusing to install packages without confirmation. Pass --yes for non-interactive use.",
+            ));
+        }
+        print!(
+            "{} Install {} {} for {}? Administrator permission will be requested. [y/N] ",
+            palette.bold("?"),
+            package.package,
+            driver.version,
+            status.gpu.name
+        );
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        let answer = answer.trim().to_ascii_lowercase();
+        if answer != "y" && answer != "yes" {
+            println!("{}", palette.yellow("Cancelled."));
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+
+    println!(
+        "{} Installing {} {} with {} (administrator permission may be requested)...",
+        palette.cyan("→"),
+        package.package,
+        driver.version,
+        package.manager.label()
+    );
+    let options = InstallOptions {
+        silent: args.silent,
+        clean: false,
+    };
+    crate::package::install_package(package, &options)?;
+    println!(
+        "{} Driver package {} installed. A reboot may be required.",
+        palette.green("✔"),
+        package.package
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn handle_install_windows(args: InstallArgs, palette: Palette) -> AppResult<ExitCode> {
     let statuses = check_gpus(false)?;
     let status = select_gpu(&statuses, args.gpu.as_deref())?;
     let driver = require_driver(status)?;

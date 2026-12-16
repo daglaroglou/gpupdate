@@ -1,6 +1,8 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use crate::error::{AppError, AppResult};
+#[cfg(any(windows, not(target_os = "linux")))]
+use crate::error::AppError;
+use crate::error::AppResult;
 #[cfg(windows)]
 use crate::sysutil::hidden_command;
 use crate::version::DriverVersion;
@@ -142,13 +144,6 @@ ConvertTo-Json -InputObject $gpus -Compress -Depth 3
 /// Detect display adapters. Virtual/software adapters are included in the raw
 /// result with `physical = false`.
 pub fn detect_gpus() -> AppResult<Vec<Gpu>> {
-    #[cfg(not(windows))]
-    {
-        Err(AppError::msg(
-            "GPU detection is currently implemented for Windows only.",
-        ))
-    }
-
     #[cfg(windows)]
     {
         let output = hidden_command("powershell")
@@ -172,6 +167,18 @@ pub fn detect_gpus() -> AppResult<Vec<Gpu>> {
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         parse_gpu_json(stdout.trim())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::detect_linux_gpus()
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Err(AppError::msg(
+            "GPU detection is implemented for Windows and Linux only.",
+        ))
     }
 }
 

@@ -10,6 +10,9 @@ use crate::models::url_decode;
 use crate::nvidia::{
     DriverInfo, NvidiaCatalogEntry, fetch_catalog, lookup_latest_driver, make_api_client,
 };
+use crate::package::{
+    DriverPackage, PackageCandidate, PackageManager, detect_distro, query_package_candidate,
+};
 #[cfg(windows)]
 use crate::sysutil::{escape_powershell_single_quoted, hidden_command};
 use crate::version::DriverVersion;
@@ -33,6 +36,9 @@ pub struct GpuStatus {
     pub latest: Option<DriverInfo>,
     pub status: UpdateStatus,
     pub message: Option<String>,
+    /// Distribution package selected for installation on Linux.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<DriverPackage>,
 }
 
 impl GpuStatus {
@@ -49,6 +55,10 @@ pub fn check_gpus(include_virtual: bool) -> AppResult<Vec<GpuStatus>> {
         .filter(|gpu| include_virtual || gpu.physical)
         .collect();
     reindex(&mut gpus);
+
+    if cfg!(target_os = "linux") {
+        return Ok(check_gpus_linux(gpus));
+    }
 
     let client = make_api_client()?;
     let mut catalog: Option<Result<Vec<NvidiaCatalogEntry>, String>> = None;
@@ -68,6 +78,7 @@ pub fn check_gpus(include_virtual: bool) -> AppResult<Vec<GpuStatus>> {
                 installed_version,
                 latest: None,
                 status: UpdateStatus::Unsupported,
+                package: None,
             });
             continue;
         }
@@ -84,6 +95,7 @@ pub fn check_gpus(include_virtual: bool) -> AppResult<Vec<GpuStatus>> {
                     installed_version,
                     latest: None,
                     status: UpdateStatus::Error,
+                    package: None,
                 });
                 continue;
             }
@@ -126,6 +138,7 @@ pub fn check_gpus(include_virtual: bool) -> AppResult<Vec<GpuStatus>> {
                     latest: Some(driver),
                     status,
                     message,
+                    package: None,
                 });
             }
             Err(err) => {
@@ -136,12 +149,180 @@ pub fn check_gpus(include_virtual: bool) -> AppResult<Vec<GpuStatus>> {
                     installed_version,
                     latest: None,
                     status: UpdateStatus::Error,
+                    package: None,
                 });
             }
         }
     }
 
     Ok(results)
+}
+
+fn linux_driver_info(candidate: &PackageCandidate) -> DriverInfo {
+    let target = &candidate.target;
+    DriverInfo {
+        id: target.package.clone(),
+        name: format!("NVIDIA driver package ({})", target.package),
+        version: target.candidate_version.clone(),
+        release_date: candidate.release_date.clone().unwrap_or_default(),
+        file_size: candidate.size.clone().unwrap_or_default(),
+        download_url: String::new(),
+        details_url: target.manager.driver_guide_url().to_string(),
+        release_notes: candidate.description.clone(),
+        is_beta: false,
+        is_whql: false,
+        product_family: Some(target.distro_name.clone()),
+        os_name: Some(format!(
+            "{} ({})",
+            target.distro_name,
+            target.manager.label()
+        )),
+    }
+}
+
+fn check_gpus_linux(gpus: Vec<Gpu>) -> Vec<GpuStatus> {
+    let distro = detect_distro();
+    let kernel_release = crate::linux::kernel_release().unwrap_or_default();
+    let manager = PackageManager::from_family(distro.family);
+    let mut candidate: Option<Result<PackageCandidate, String>> = None;
+    let mut results = Vec::with_capacity(gpus.len());
+
+    for gpu in gpus {
+        let normalized = gpu.normalized_nvidia_version();
+        let installed_version = normalized.clone().unwrap_or_else(|| {
+            if gpu.driver_version.trim().is_empty() {
+                "Not installed".to_string()
+            } else {
+                gpu.driver_version.clone()
+            }
+        });
+
+        if !gpu.physical || gpu.vendor != Vendor::Nvidia {
+            results.push(GpuStatus {
+                message: Some(gpu.vendor_support_message()),
+                gpu,
+                normalized_version: normalized,
+                installed_version,
+                latest: None,
+                status: UpdateStatus::Unsupported,
+                package: None,
+            });
+            continue;
+        }
+
+        let Some(manager) = manager else {
+            results.push(GpuStatus {
+                message: Some(format!(
+                    "Automatic driver updates on Linux are supported on Arch-based and Debian-based distributions; detected '{}'.",
+                    distro.name()
+                )),
+                gpu,
+                normalized_version: normalized,
+                installed_version,
+                latest: None,
+                status: UpdateStatus::Unsupported,
+                package: None,
+            });
+            continue;
+        };
+
+        let candidate_result = candidate.get_or_insert_with(|| {
+            query_package_candidate(&distro, &kernel_release).map_err(|e| e.to_string())
+        });
+        let candidate = match candidate_result {
+            Ok(candidate) => candidate.clone(),
+            Err(err) => {
+                results.push(GpuStatus {
+                    message: Some(format!(
+                        "Failed to query {} driver package: {err}",
+                        manager.label()
+                    )),
+                    gpu,
+                    normalized_version: normalized,
+                    installed_version,
+                    latest: None,
+                    status: UpdateStatus::Error,
+                    package: None,
+                });
+                continue;
+            }
+        };
+
+        let driver = linux_driver_info(&candidate);
+        let loaded_key = DriverVersion::parse(&gpu.driver_version);
+        let package_key = candidate
+            .target
+            .installed_package_version
+            .as_deref()
+            .and_then(DriverVersion::parse);
+        let candidate_key = DriverVersion::parse(&candidate.target.candidate_version);
+
+        let Some(candidate_key) = candidate_key else {
+            results.push(GpuStatus {
+                message: Some(format!(
+                    "Could not parse candidate driver version '{}'.",
+                    candidate.target.candidate_version
+                )),
+                gpu,
+                normalized_version: normalized,
+                installed_version,
+                latest: Some(driver),
+                status: UpdateStatus::Unknown,
+                package: Some(candidate.target.clone()),
+            });
+            continue;
+        };
+
+        let effective_installed = match (loaded_key, package_key) {
+            (Some(loaded), Some(package)) => Some(loaded.max(package)),
+            (Some(loaded), None) => Some(loaded),
+            (None, Some(package)) => Some(package),
+            (None, None) => None,
+        };
+        let display_installed = loaded_key.or(package_key);
+        let normalized_version = display_installed.map(|version| version.to_string());
+        let installed_version = normalized_version.clone().unwrap_or(installed_version);
+
+        let (status, message) = match effective_installed {
+            None => (
+                UpdateStatus::UpdateAvailable,
+                Some(format!(
+                    "NVIDIA driver is not installed; package {} {} is available.",
+                    candidate.target.package, candidate.target.candidate_version
+                )),
+            ),
+            Some(installed) if candidate_key.is_newer_than(installed) => (
+                UpdateStatus::UpdateAvailable,
+                Some(format!(
+                    "Update available: {installed} -> {candidate_key} (package {})",
+                    candidate.target.package
+                )),
+            ),
+            Some(_) => {
+                let reboot_message = (package_key.is_some()
+                    && loaded_key.is_none_or(|loaded| loaded < candidate_key))
+                .then(|| {
+                    format!(
+                        "Driver package {} {} is installed; reboot to load the new driver.",
+                        candidate.target.package, candidate.target.candidate_version
+                    )
+                });
+                (UpdateStatus::UpToDate, reboot_message)
+            }
+        };
+
+        results.push(GpuStatus {
+            gpu,
+            normalized_version,
+            installed_version,
+            latest: Some(driver),
+            status,
+            message,
+            package: Some(candidate.target.clone()),
+        });
+    }
+
+    results
 }
 
 /// Pick a GPU either by 1-based index or a case-insensitive name substring.
@@ -410,11 +591,11 @@ pub fn open_url(url: &str) -> AppResult<()> {
         return Err(AppError::msg("No URL is available to open."));
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = url;
         Err(AppError::msg(
-            "Opening URLs is currently implemented for Windows only.",
+            "Opening URLs is supported on Windows and Linux only.",
         ))
     }
 
@@ -426,6 +607,23 @@ pub fn open_url(url: &str) -> AppResult<()> {
             .args(["-NoProfile", "-NonInteractive", "-Command", &command])
             .spawn()?;
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::{Command, Stdio};
+        Command::new("xdg-open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| {
+                AppError::msg(format!(
+                    "Failed to open browser with xdg-open: {err}. Open {url} manually."
+                ))
+            })
     }
 }
 

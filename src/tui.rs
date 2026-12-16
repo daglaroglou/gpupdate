@@ -126,6 +126,12 @@ struct App {
     started: Instant,
     download_dir: PathBuf,
     should_quit: bool,
+    deferred_install: Option<usize>,
+}
+
+enum LoopExit {
+    Quit,
+    Install(usize),
 }
 
 impl App {
@@ -147,6 +153,7 @@ impl App {
             started: Instant::now(),
             download_dir: default_download_dir(),
             should_quit: false,
+            deferred_install: None,
         }
     }
 
@@ -190,6 +197,12 @@ impl App {
     }
 
     fn start_download(&mut self, index: usize, force: bool) {
+        if cfg!(target_os = "linux") {
+            self.notice = Some(Notice::warning(
+                "On Linux, drivers are installed with the system package manager. Press i to install.",
+            ));
+            return;
+        }
         if self.downloading {
             self.notice = Some(Notice::warning("A download is already in progress."));
             return;
@@ -251,7 +264,12 @@ impl App {
         };
         if status.latest.is_none() {
             self.notice = Some(Notice::warning(format!(
-                "No installer is available for {}.",
+                "No {} is available for {}.",
+                if cfg!(target_os = "linux") {
+                    "driver package"
+                } else {
+                    "installer"
+                },
                 status.gpu.name
             )));
             return;
@@ -260,6 +278,10 @@ impl App {
     }
 
     fn launch_for(&mut self, index: usize) {
+        if cfg!(target_os = "linux") {
+            self.deferred_install = Some(index);
+            return;
+        }
         let Some(status) = self.gpus.get(index) else {
             return;
         };
@@ -333,8 +355,13 @@ impl App {
                         .filter(|s| s.status == UpdateStatus::Error)
                         .count();
                     if updates > 0 {
+                        let action = if cfg!(target_os = "linux") {
+                            "Press i to install."
+                        } else {
+                            "Press i to install or d to download."
+                        };
                         self.notice = Some(Notice::warning(format!(
-                            "Driver update available for {updates} GPU(s). Press i to install or d to download."
+                            "Driver update available for {updates} GPU(s). {action}"
                         )));
                     } else if errors > 0 {
                         self.notice = Some(Notice::warning(format!(
@@ -586,21 +613,75 @@ fn spawn_install(tx: Sender<WorkerMsg>, index: usize, path: PathBuf) {
 }
 
 pub fn run_tui() -> AppResult<()> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut app = App::new(tx.clone());
-    spawn_refresh(tx.clone());
+    let mut pending_notice: Option<Notice> = None;
+    loop {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx.clone());
+        if let Some(notice) = pending_notice.take() {
+            app.notice = Some(notice);
+        }
+        spawn_refresh(tx.clone());
 
-    let mut terminal = ratatui::init();
-    let result = run_loop(&mut terminal, &mut app, &rx);
-    ratatui::restore();
-    result
+        let mut terminal = ratatui::init();
+        let result = run_loop(&mut terminal, &mut app, &rx);
+        ratatui::restore();
+        match result? {
+            LoopExit::Quit => return Ok(()),
+            LoopExit::Install(index) => {
+                let status = app.gpus.get(index).cloned();
+                pending_notice = Some(run_install_outside_tui(status));
+            }
+        }
+    }
+}
+
+/// Linux package managers are terminal programs that may prompt for
+/// administrator credentials, so the TUI restores the terminal before running
+/// the install outside of raw mode.
+fn run_install_outside_tui(status: Option<GpuStatus>) -> Notice {
+    let Some(status) = status else {
+        return Notice::error("Selected GPU is no longer available.");
+    };
+    let Some(driver) = status.latest.as_ref() else {
+        return Notice::warning(format!(
+            "No driver package is available for {}.",
+            status.gpu.name
+        ));
+    };
+    let Some(package) = status.package.as_ref() else {
+        return Notice::error(format!(
+            "No distribution driver package is available for {}.",
+            status.gpu.name
+        ));
+    };
+
+    println!();
+    println!(
+        "Installing {} {} for {} with {} (administrator permission may be requested)...",
+        package.package,
+        driver.version,
+        status.gpu.name,
+        package.manager.label()
+    );
+    let notice = match crate::package::install_package(package, &InstallOptions::default()) {
+        Ok(()) => Notice::success(format!(
+            "Driver package {} installed. A reboot may be required.",
+            package.package
+        )),
+        Err(err) => Notice::error(format!("Package installation failed: {err}")),
+    };
+    println!("{}", notice.text);
+    println!("Press Enter to return to gpupdate...");
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    notice
 }
 
 fn run_loop(
     terminal: &mut DefaultTerminal,
     app: &mut App,
     rx: &Receiver<WorkerMsg>,
-) -> AppResult<()> {
+) -> AppResult<LoopExit> {
     loop {
         loop {
             match rx.try_recv() {
@@ -612,8 +693,11 @@ fn run_loop(
 
         terminal.draw(|frame| draw(frame, app))?;
 
+        if let Some(index) = app.deferred_install {
+            return Ok(LoopExit::Install(index));
+        }
         if app.should_quit {
-            break;
+            return Ok(LoopExit::Quit);
         }
 
         if event::poll(Duration::from_millis(80))? {
@@ -623,7 +707,6 @@ fn run_loop(
             }
         }
     }
-    Ok(())
 }
 
 fn status_badge(status: UpdateStatus) -> (&'static str, Color) {
@@ -912,12 +995,11 @@ fn draw_details(frame: &mut Frame, app: &App, area: Rect) {
     top_lines.push(Line::from(meta));
     top_lines.push(Line::from(""));
 
-    let installed_value = if let Some(norm) = &status.normalized_version {
-        format!("{}  ({})", norm, status.gpu.driver_version)
-    } else if status.gpu.driver_version.is_empty() {
-        "Unknown".to_string()
-    } else {
-        status.gpu.driver_version.clone()
+    let installed_value = match (&status.normalized_version, status.gpu.driver_version.trim()) {
+        (Some(norm), raw) if raw.is_empty() || norm == raw => norm.clone(),
+        (Some(norm), raw) => format!("{norm}  ({raw})"),
+        (None, "") => "Unknown".to_string(),
+        (None, raw) => raw.to_string(),
     };
     top_lines.push(Line::from(vec![label("Installed"), value(installed_value)]));
 
@@ -960,20 +1042,30 @@ fn draw_details(frame: &mut Frame, app: &App, area: Rect) {
         }
         top_lines.push(Line::from(release_spans));
 
-        let destination = download_destination(&app.download_dir, driver);
-        if destination.exists() {
+        if !driver.download_url.trim().is_empty() {
+            let destination = download_destination(&app.download_dir, driver);
+            if destination.exists() {
+                top_lines.push(Line::from(vec![
+                    label("Downloaded"),
+                    Span::styled(destination.display().to_string(), Style::default().fg(GOOD)),
+                ]));
+            }
             top_lines.push(Line::from(vec![
-                label("Downloaded"),
-                Span::styled(destination.display().to_string(), Style::default().fg(GOOD)),
+                label("Download"),
+                Span::styled(
+                    driver.download_url.clone(),
+                    Style::default().fg(Color::LightCyan),
+                ),
+            ]));
+        } else if let Some(package) = &status.package {
+            top_lines.push(Line::from(vec![
+                label("Package"),
+                Span::styled(
+                    format!("{} ({})", package.package, package.manager.label()),
+                    Style::default().fg(Color::White),
+                ),
             ]));
         }
-        top_lines.push(Line::from(vec![
-            label("Download"),
-            Span::styled(
-                driver.download_url.clone(),
-                Style::default().fg(Color::LightCyan),
-            ),
-        ]));
     } else {
         top_lines.push(Line::from(vec![
             label("Latest"),
@@ -1011,9 +1103,14 @@ fn draw_details(frame: &mut Frame, app: &App, area: Rect) {
     let top = Paragraph::new(Text::from(top_lines)).wrap(Wrap { trim: false });
     frame.render_widget(top, inner_chunks[0]);
 
+    let notes_title = if cfg!(target_os = "linux") && status.package.is_some() {
+        "PACKAGE NOTES"
+    } else {
+        "RELEASE NOTES"
+    };
     let mut notes_lines: Vec<Line> = Vec::new();
     notes_lines.push(Line::from(vec![Span::styled(
-        "RELEASE NOTES",
+        notes_title,
         Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
     )]));
     let notes_text = status
@@ -1099,7 +1196,12 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     let (text, color) = match &app.notice {
         Some(notice) => (notice.text.clone(), notice.color()),
         None => (
-            "Ready. Press d to download, i to install, r to refresh, ? for help.".to_string(),
+            if cfg!(target_os = "linux") {
+                "Ready. Press i to install the driver package, r to refresh, ? for help."
+                    .to_string()
+            } else {
+                "Ready. Press d to download, i to install, r to refresh, ? for help.".to_string()
+            },
             MUTED,
         ),
     };
@@ -1124,16 +1226,28 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
 fn draw_footer(frame: &mut Frame, _app: &App, area: Rect) {
     let key_style = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
     let label_style = Style::default().fg(MUTED);
-    let hints: Vec<(&str, &str)> = vec![
-        ("↑/↓", "Select"),
-        ("r", "Refresh"),
-        ("d", "Download"),
-        ("i", "Install"),
-        ("o", "Open page"),
-        ("PgUp/PgDn", "Notes"),
-        ("?", "Help"),
-        ("q", "Quit"),
-    ];
+    let hints: Vec<(&str, &str)> = if cfg!(target_os = "linux") {
+        vec![
+            ("↑/↓", "Select"),
+            ("r", "Refresh"),
+            ("i", "Install"),
+            ("o", "Open guide"),
+            ("PgUp/PgDn", "Notes"),
+            ("?", "Help"),
+            ("q", "Quit"),
+        ]
+    } else {
+        vec![
+            ("↑/↓", "Select"),
+            ("r", "Refresh"),
+            ("d", "Download"),
+            ("i", "Install"),
+            ("o", "Open page"),
+            ("PgUp/PgDn", "Notes"),
+            ("?", "Help"),
+            ("q", "Quit"),
+        ]
+    };
     let mut spans = Vec::new();
     for (idx, (key, label)) in hints.iter().enumerate() {
         if idx > 0 {
@@ -1190,25 +1304,40 @@ fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
         ]));
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "The installer will be downloaded if needed and launched with administrator rights.",
-        Style::default().fg(Color::Gray),
-    )));
-    let destination = status
-        .latest
-        .as_ref()
-        .map(|d| download_destination(&app.download_dir, d));
-    if let Some(dest) = destination {
-        if dest.exists() {
-            lines.push(Line::from(Span::styled(
-                "The installer is already downloaded and ready to launch.",
-                Style::default().fg(GOOD),
-            )));
-        } else {
-            lines.push(Line::from(Span::styled(
-                format!("Download folder: {}", app.download_dir.display()),
-                Style::default().fg(Color::Gray),
-            )));
+    if cfg!(target_os = "linux") {
+        lines.push(Line::from(Span::styled(
+            "The driver will be installed with the system package manager and administrator rights.",
+            Style::default().fg(Color::Gray),
+        )));
+        if let Some(package) = &status.package {
+            for command in crate::package::command_preview(package) {
+                lines.push(Line::from(Span::styled(
+                    format!("Command: {command}"),
+                    Style::default().fg(Color::Gray),
+                )));
+            }
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            "The installer will be downloaded if needed and launched with administrator rights.",
+            Style::default().fg(Color::Gray),
+        )));
+        let destination = status
+            .latest
+            .as_ref()
+            .map(|d| download_destination(&app.download_dir, d));
+        if let Some(dest) = destination {
+            if dest.exists() {
+                lines.push(Line::from(Span::styled(
+                    "The installer is already downloaded and ready to launch.",
+                    Style::default().fg(GOOD),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    format!("Download folder: {}", app.download_dir.display()),
+                    Style::default().fg(Color::Gray),
+                )));
+            }
         }
     }
     lines.push(Line::from(Span::styled(
@@ -1253,18 +1382,38 @@ fn draw_help(frame: &mut Frame, area: Rect) {
 
     let key_style = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
     let text_style = Style::default().fg(Color::Gray);
-    let entries = [
+    let mut entries: Vec<(&str, &str)> = vec![
         ("↑/↓ or j/k", "Select a GPU"),
         ("Home/End or g/G", "Jump to first/last GPU"),
         ("r", "Refresh GPU and driver information"),
-        ("d", "Download latest driver for selected GPU"),
-        ("D", "Force re-download of latest driver"),
-        ("i or Enter", "Download and launch installer (UAC prompt)"),
-        ("o", "Open release/download page in browser"),
-        ("PgUp/PgDn or [ ]", "Scroll release notes"),
+    ];
+    if cfg!(target_os = "linux") {
+        entries.push((
+            "i or Enter",
+            "Install the driver package with the system package manager (with confirmation)",
+        ));
+    } else {
+        entries.push(("d", "Download latest driver for selected GPU"));
+        entries.push(("D", "Force re-download of latest driver"));
+        entries.push(("i or Enter", "Download and launch installer (UAC prompt)"));
+    }
+    let (open_desc, scroll_desc) = if cfg!(target_os = "linux") {
+        (
+            "Open driver guide or package page in browser",
+            "Scroll driver/package notes",
+        )
+    } else {
+        (
+            "Open release/download page in browser",
+            "Scroll release notes",
+        )
+    };
+    entries.extend([
+        ("o", open_desc),
+        ("PgUp/PgDn or [ ]", scroll_desc),
         ("?", "Show / hide this help"),
         ("q or Esc", "Quit"),
-    ];
+    ]);
     let mut lines: Vec<Line> = Vec::new();
     for (key, desc) in entries {
         lines.push(Line::from(vec![
@@ -1274,7 +1423,11 @@ fn draw_help(frame: &mut Frame, area: Rect) {
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Automatic lookups support NVIDIA GPUs. AMD/Intel GPUs show the installed driver and vendor link.",
+        if cfg!(target_os = "linux") {
+            "Automatic package updates support NVIDIA GPUs on Arch-based and Debian-based distributions. AMD/Intel GPUs show the installed driver and vendor link."
+        } else {
+            "Automatic lookups support NVIDIA GPUs. AMD/Intel GPUs show the installed driver and vendor link."
+        },
         Style::default().fg(MUTED),
     )));
 
@@ -1351,6 +1504,7 @@ mod tests {
             } else {
                 None
             },
+            package: None,
         }
     }
 

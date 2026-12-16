@@ -22,6 +22,9 @@ pub enum AppError {
     #[error("Installer exited with code {0}")]
     InstallerFailed(i32),
 
+    #[error("Package manager exited with code {code}: {command}")]
+    PackageManagerFailed { command: String, code: i32 },
+
     #[error("Could not create download directory {path}: {source}")]
     CreateDir {
         path: PathBuf,
