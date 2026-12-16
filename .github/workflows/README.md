@@ -70,20 +70,20 @@ The workflow has `contents: write` permission so the publish job can create the 
    - `ubuntu-latest` targeting `x86_64-unknown-linux-gnu`
    - `windows-latest` targeting `x86_64-pc-windows-msvc`
 
-   Each matrix job installs stable Rust with the target, caches Cargo artifacts, runs the test suite with `--locked`, builds the optimized binary, and packages it with `README.md`:
+   Each matrix job installs stable Rust with the target, caches Cargo artifacts, runs the test suite with `--locked`, builds the optimized binary, and copies the raw executable into `dist/`:
 
-   - Linux: `gpupdate-linux-x86_64.tar.gz` containing `gpupdate-linux-x86_64/gpupdate` and `gpupdate-linux-x86_64/README.md` (the binary is stripped when `strip` is available).
-   - Windows: `gpupdate-windows-x86_64.zip` containing `gpupdate-windows-x86_64/gpupdate.exe` and `gpupdate-windows-x86_64/README.md`.
+   - Linux: `gpupdate-linux-x86_64` (the binary is stripped when `strip` is available).
+   - Windows: `gpupdate-windows-x86_64.exe`.
 
-2. **`publish`** — downloads both packaged artifacts, generates `SHA256SUMS.txt` for every file in `dist/`, resolves the tag, and creates or updates a GitHub Release using `softprops/action-gh-release`.
+2. **`publish`** — downloads both executable artifacts, generates `SHA256SUMS.txt` for every file in `dist/`, resolves the tag, and creates or updates a GitHub Release using `softprops/action-gh-release`.
 
    Release assets are:
 
-   - `gpupdate-linux-x86_64.tar.gz`
-   - `gpupdate-windows-x86_64.zip`
+   - `gpupdate-linux-x86_64`
+   - `gpupdate-windows-x86_64.exe`
    - `SHA256SUMS.txt`
 
-   Release notes are generated automatically from commits and merged pull requests. Tags containing a hyphen (for example `v0.2.0-beta.1`) are published as prereleases.
+   No archives or README files are attached to the release. Release notes are generated automatically from commits and merged pull requests. Tags containing a hyphen (for example `v0.2.0-beta.1`) are published as prereleases.
 
 ### Publishing a release
 
@@ -107,11 +107,12 @@ After the release finishes, verify the downloaded assets:
 
 ```powershell
 # Windows
-Get-FileHash .\gpupdate-windows-x86_64.zip -Algorithm SHA256
+Get-FileHash .\gpupdate-windows-x86_64.exe -Algorithm SHA256
 ```
 
 ```bash
 # Linux
+chmod +x gpupdate-linux-x86_64
 sha256sum -c SHA256SUMS.txt
 ```
 
@@ -195,7 +196,7 @@ cargo llvm-cov --locked --all-targets --all-features --lcov --output-path lcov.i
 
 - **MSRV failures** — the minimum supported Rust version is defined by `rust-version` in `Cargo.toml` and tested with `1.88.0` in CI. If a dependency update raises its MSRV, update `Cargo.toml`, the test matrix in `ci.yml`, and the requirement listed in the top-level `README.md`.
 - **Linux build failures** — the Linux target builds with `rustls` and `aws-lc-rs`; GitHub's `ubuntu-latest` image already includes the C compiler and CMake required by `aws-lc-sys`.
-- **Windows path differences** — PowerShell packaging steps use Windows paths and `Compress-Archive`; do not switch those steps to `bash` on Windows runners.
+- **Windows path differences** — PowerShell packaging steps use Windows paths, and the CI packaging step uses `Compress-Archive`; do not switch those steps to `bash` on Windows runners.
 - **Release tag permissions** — if a release fails with a permissions error, confirm the repository allows GitHub Actions to create releases and that the workflow still has `contents: write`.
 - **Missing labels** — if custom labels such as `rust` or `github-actions` do not exist yet, create them in the repository's Issues settings or adjust `.github/dependabot.yml`.
 - **Auto-merge did not merge a Dependabot PR** — confirm **Allow auto-merge** is enabled, branch protection on `main` requires the CI status checks, and the PR is a patch or minor update. Check the **Dependabot Auto-merge** workflow run log for the metadata output and API error. If a grouped PR contains a major update, it is intentionally left for manual review.

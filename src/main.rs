@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "console")]
+
 mod error;
 mod gpu;
 mod linux;
@@ -216,17 +218,52 @@ fn color_enabled(no_color: bool) -> bool {
     std::io::stdout().is_terminal()
 }
 
+/// Return true when this process is the only one attached to its console,
+/// which is the case when the executable was launched by double-clicking or
+/// from a shortcut rather than from an existing shell.
+#[cfg(windows)]
+fn owns_console_window() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleProcessList(process_list: *mut u32, process_count: u32) -> u32;
+    }
+
+    let mut processes = [0u32; 16];
+    // SAFETY: `processes` is a valid writable buffer of `processes.len()` elements.
+    let count = unsafe { GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as u32) };
+    count == 1
+}
+
+/// Keep the console window open after a double-click launch so the output
+/// remains readable.
+#[cfg(windows)]
+fn keep_console_open() {
+    if !owns_console_window() || !std::io::stdin().is_terminal() {
+        return;
+    }
+    println!();
+    print!("Press Enter to exit...");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let palette = Palette::new(color_enabled(cli.no_color));
 
-    match dispatch(cli, palette) {
+    let code = match dispatch(cli, palette) {
         Ok(code) => code,
         Err(err) => {
             eprintln!("{} {err}", palette.red("error:"));
             ExitCode::FAILURE
         }
-    }
+    };
+
+    #[cfg(windows)]
+    keep_console_open();
+
+    code
 }
 
 fn dispatch(cli: Cli, palette: Palette) -> AppResult<ExitCode> {

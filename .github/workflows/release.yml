@@ -57,34 +57,28 @@ jobs:
       - name: Build release binary
         run: cargo build --locked --release --all-features --target ${{ matrix.target }}
 
-      - name: Package binary (Linux)
+      - name: Prepare binary (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          dir="dist/${{ matrix.artifact }}"
-          mkdir -p "$dir"
-          cp "target/${{ matrix.target }}/release/gpupdate" "$dir/gpupdate"
-          cp README.md "$dir/README.md"
-          strip "$dir/gpupdate" || true
-          tar -C dist -czf "dist/${{ matrix.artifact }}.tar.gz" "${{ matrix.artifact }}"
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/gpupdate" "dist/${{ matrix.artifact }}"
+          strip "dist/${{ matrix.artifact }}" || true
 
-      - name: Package binary (Windows)
+      - name: Prepare binary (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $dir = "dist/${{ matrix.artifact }}"
-          New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/gpupdate.exe" "$dir/gpupdate.exe"
-          Copy-Item "README.md" "$dir/README.md"
-          Compress-Archive -Path "$dir/*" -DestinationPath "dist/${{ matrix.artifact }}.zip"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/gpupdate.exe" "dist/${{ matrix.artifact }}.exe"
 
       - name: Upload Linux artifact
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}.tar.gz
+          path: dist/${{ matrix.artifact }}
           if-no-files-found: error
           retention-days: 7
 
@@ -93,7 +87,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}.zip
+          path: dist/${{ matrix.artifact }}.exe
           if-no-files-found: error
           retention-days: 7
 
@@ -148,6 +142,6 @@ jobs:
           prerelease: ${{ steps.release.outputs.prerelease == 'true' }}
           fail_on_unmatched_files: true
           files: |
-            dist/gpupdate-linux-x86_64.tar.gz
-            dist/gpupdate-windows-x86_64.zip
+            dist/gpupdate-linux-x86_64
+            dist/gpupdate-windows-x86_64.exe
             dist/SHA256SUMS.txt

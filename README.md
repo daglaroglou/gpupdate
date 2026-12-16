@@ -76,7 +76,7 @@ The repository is automated with GitHub Actions and Dependabot. See [`.github/wo
 | Automation | File | Trigger | What it does |
 | --- | --- | --- | --- |
 | **CI** | `.github/workflows/ci.yml` | Pushes to `main`, pull requests to `main`, weekly schedule, manual dispatch | Runs formatting checks, Clippy on Linux and Windows, tests on Linux and Windows with stable Rust and MSRV 1.88.0, rustdoc checks, coverage report, and release builds with downloadable Linux/Windows artifacts and SHA-256 checksums |
-| **Release** | `.github/workflows/release.yml` | Tags matching `v*.*.*`, manual dispatch | Tests and builds both platforms, packages `gpupdate-linux-x86_64.tar.gz` and `gpupdate-windows-x86_64.zip`, generates `SHA256SUMS.txt`, and publishes a GitHub Release with generated notes |
+| **Release** | `.github/workflows/release.yml` | Tags matching `v*.*.*`, manual dispatch | Tests and builds both platforms, publishes the raw `gpupdate-linux-x86_64` and `gpupdate-windows-x86_64.exe` executables with `SHA256SUMS.txt`, and creates a GitHub Release with generated notes |
 | **Dependabot** | `.github/dependabot.yml` | Weekly on Mondays (UTC) | Opens grouped pull requests for Cargo and GitHub Actions dependency updates |
 | **Dependabot auto-merge** | `.github/workflows/dependabot-automerge.yml` | Dependabot pull requests targeting `main` | Enables squash auto-merge for minor and patch updates once required CI checks pass; major updates stay manual |
 
@@ -93,7 +93,7 @@ Dependabot auto-merge uses GitHub's native auto-merge feature. It requires **All
    git push origin v0.1.0
    ```
 
-The release workflow publishes the artifacts and checksums on the GitHub Releases page. Tags containing a hyphen (for example `v0.2.0-beta.1`) are marked as prereleases. Maintainers can also start the workflow manually with a tag name from the Actions tab.
+The release workflow publishes only the executables and their checksums on the GitHub Releases page: `gpupdate-linux-x86_64`, `gpupdate-windows-x86_64.exe`, and `SHA256SUMS.txt`. On Linux, mark the downloaded binary executable with `chmod +x gpupdate-linux-x86_64`. Tags containing a hyphen (for example `v0.2.0-beta.1`) are marked as prereleases. Maintainers can also start the workflow manually with a tag name from the Actions tab.
 
 ### Build artifacts
 
@@ -103,7 +103,7 @@ Every CI run uploads:
 - `gpupdate-linux-x86_64` — `gpupdate-linux-x86_64.tar.gz` and `SHA256SUMS-linux.txt`
 - `coverage-lcov` — `lcov.info` coverage report from Linux
 
-Verify downloads with `Get-FileHash` on Windows or `sha256sum -c SHA256SUMS.txt` on Linux.
+These CI artifacts are separate from GitHub Release assets, which contain only the raw executables and `SHA256SUMS.txt`.
 
 ## Project layout
 
@@ -131,7 +131,7 @@ src/
 
 ## Usage
 
-Running `gpupdate` with no command performs a driver update check.
+Running `gpupdate` with no command performs a driver update check. On Windows, double-clicking `gpupdate.exe` opens a console window and runs that check; when the program is the only process in its console window, it prints `Press Enter to exit...` and waits so the output stays visible before the window closes.
 
 ```text
 gpupdate [OPTIONS] [COMMAND]
