@@ -304,7 +304,7 @@ pub fn html_to_text(input: &str) -> String {
                     text.push('\n');
                     text.push_str("- ");
                 }
-                "p" | "div" | "h1" | "h2" | "h3" | "h4" | "ul" | "ol" if is_closing => {
+                "p" | "div" | "h1" | "h2" | "h3" | "h4" | "strong" | "ul" | "ol" if is_closing => {
                     text.push('\n');
                 }
                 _ => {}
@@ -332,24 +332,163 @@ pub fn html_to_text(input: &str) -> String {
     lines.join("\n")
 }
 
-fn decode_html_entities(input: &str) -> String {
-    input
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&ndash;", "-")
-        .replace("&mdash;", "-")
-        .replace("&rsquo;", "'")
-        .replace("&lsquo;", "'")
-        .replace("&ldquo;", "\"")
-        .replace("&rdquo;", "\"")
-        .replace("&trade;", "TM")
-        .replace("&reg;", "(R)")
-        .replace("&hellip;", "...")
+/// Strip `<script>`, `<style>`, `<noscript>`, and `<svg>` blocks before
+/// converting a full HTML document into readable text.
+pub fn html_document_to_text(input: &str) -> String {
+    let stripped = strip_html_elements(input, &["script", "style", "noscript", "svg"]);
+    html_to_text(&stripped)
+}
+
+fn strip_html_elements(input: &str, tags: &[&str]) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+
+    while pos < input.len() {
+        let mut next_open: Option<(usize, &str)> = None;
+        for tag in tags {
+            let pattern = format!("<{tag}");
+            let mut search_from = pos;
+            while let Some(rel) = lower[search_from..].find(&pattern) {
+                let index = search_from + rel;
+                let after = lower[index + pattern.len()..].chars().next();
+                if after.is_none_or(|c| c.is_whitespace() || c == '>' || c == '/') {
+                    if next_open.is_none_or(|(best, _)| index < best) {
+                        next_open = Some((index, tag));
+                    }
+                    break;
+                }
+                search_from = index + pattern.len();
+            }
+        }
+
+        let Some((start, tag)) = next_open else {
+            out.push_str(&input[pos..]);
+            break;
+        };
+        out.push_str(&input[pos..start]);
+
+        let after_name = start + 1 + tag.len();
+        let Some(gt_rel) = lower[after_name..].find('>') else {
+            break;
+        };
+        let content_start = after_name + gt_rel + 1;
+        let close_pattern = format!("</{tag}");
+        let Some(close_rel) = lower[content_start..].find(&close_pattern) else {
+            break;
+        };
+        let close_start = content_start + close_rel;
+        let Some(close_gt_rel) = lower[close_start..].find('>') else {
+            break;
+        };
+        pos = close_start + close_gt_rel + 1;
+    }
+
+    out
+}
+
+/// Extract an attribute value from an HTML start tag such as
+/// `<a href="...">` or `<meta name="DownloadVersion" content="..."/>`.
+pub fn html_attribute(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = name.to_ascii_lowercase();
+    let mut search = 0;
+
+    while let Some(rel) = lower[search..].find(&needle) {
+        let pos = search + rel;
+        let prev_ok = pos == 0
+            || lower[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace());
+        let after_pos = pos + needle.len();
+        let next_ok = lower[after_pos..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || c == '=');
+        if prev_ok && next_ok {
+            let rest = tag[after_pos..].trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let rest = rest.trim_start();
+                if let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                    let inner = &rest[1..];
+                    if let Some(end) = inner.find(quote) {
+                        return Some(decode_html_entities(&inner[..end]));
+                    }
+                } else {
+                    let value: String = rest
+                        .chars()
+                        .take_while(|c| !c.is_whitespace() && *c != '>')
+                        .collect();
+                    if !value.is_empty() {
+                        return Some(decode_html_entities(&value));
+                    }
+                }
+            }
+        }
+        search = after_pos.max(search + 1);
+    }
+    None
+}
+
+pub fn decode_html_entities(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut chars = input.char_indices();
+
+    while let Some((index, ch)) = chars.next() {
+        if ch != '&' {
+            output.push(ch);
+            continue;
+        }
+
+        let rest = &input[index + 1..];
+        let Some(semi) = rest.find(';').filter(|semi| *semi <= 12) else {
+            output.push('&');
+            continue;
+        };
+        let entity = &rest[..semi];
+        let decoded = match entity {
+            "nbsp" => Some(" ".to_string()),
+            "amp" => Some("&".to_string()),
+            "lt" => Some("<".to_string()),
+            "gt" => Some(">".to_string()),
+            "quot" => Some("\"".to_string()),
+            "apos" => Some("'".to_string()),
+            "ndash" => Some("-".to_string()),
+            "mdash" => Some("-".to_string()),
+            "rsquo" => Some("'".to_string()),
+            "lsquo" => Some("'".to_string()),
+            "ldquo" => Some("\"".to_string()),
+            "rdquo" => Some("\"".to_string()),
+            "trade" => Some("TM".to_string()),
+            "reg" => Some("(R)".to_string()),
+            "hellip" => Some("...".to_string()),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                u32::from_str_radix(&entity[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string())
+            }
+            _ if entity.starts_with('#') => entity[1..]
+                .parse::<u32>()
+                .ok()
+                .and_then(char::from_u32)
+                .map(|c| c.to_string()),
+            _ => None,
+        };
+
+        let Some(decoded) = decoded else {
+            output.push('&');
+            continue;
+        };
+        output.push_str(&decoded);
+        let skip = rest[..=semi].chars().count();
+        for _ in 0..skip {
+            chars.next();
+        }
+    }
+
+    output
 }
 
 #[cfg(test)]
@@ -370,5 +509,44 @@ mod tests {
         let html = "<b>Game Ready</b><br />Fixes:<ul><li>Bug A &amp; B</li><li>Bug C</li></ul>";
         let text = html_to_text(html);
         assert_eq!(text, "Game Ready\nFixes:\n- Bug A & B\n- Bug C");
+    }
+
+    #[test]
+    fn decodes_numeric_and_named_html_entities() {
+        assert_eq!(
+            decode_html_entities("{&#34;title&#34;:&#34;A &amp; B&#34;}"),
+            "{\"title\":\"A & B\"}"
+        );
+        assert_eq!(decode_html_entities("&#x2122; &#169;"), "™ ©");
+        assert_eq!(
+            decode_html_entities("unknown &bogus; entity"),
+            "unknown &bogus; entity"
+        );
+    }
+
+    #[test]
+    fn removes_script_and_style_blocks_from_documents() {
+        let html = "<html><head><style>.x { color: red; }</style><script>var x = 1;</script></head><body><h1>Title</h1><p>Body &amp; text</p></body></html>";
+        let text = html_document_to_text(html);
+        assert_eq!(text, "Title\nBody & text");
+    }
+
+    #[test]
+    fn extracts_html_attributes() {
+        let tag = r#"<meta name="DownloadVersion" content="32.0.101.8976 - Q3.26"/>"#;
+        assert_eq!(
+            html_attribute(tag, "name").as_deref(),
+            Some("DownloadVersion")
+        );
+        assert_eq!(
+            html_attribute(tag, "content").as_deref(),
+            Some("32.0.101.8976 - Q3.26")
+        );
+        let anchor = r#"<a id="button-download-0" href="https://example.com/a.exe?x=1&amp;y=2">"#;
+        assert_eq!(
+            html_attribute(anchor, "href").as_deref(),
+            Some("https://example.com/a.exe?x=1&y=2")
+        );
+        assert_eq!(html_attribute(anchor, "data-href"), None);
     }
 }

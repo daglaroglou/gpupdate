@@ -5,10 +5,10 @@ use crate::error::AppError;
 use crate::error::AppResult;
 #[cfg(windows)]
 use crate::sysutil::hidden_command;
-use crate::version::DriverVersion;
+use crate::version::{DriverVersion, NumericVersion};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Vendor {
     Nvidia,
@@ -50,7 +50,7 @@ impl Vendor {
     }
 
     pub fn supports_auto_update(self) -> bool {
-        matches!(self, Vendor::Nvidia)
+        matches!(self, Vendor::Nvidia | Vendor::Amd | Vendor::Intel)
     }
 
     pub fn download_url(self) -> Option<&'static str> {
@@ -97,14 +97,32 @@ impl Gpu {
         }
     }
 
+    /// Normalised installed driver version for display and comparison.
+    ///
+    /// NVIDIA marketing versions are converted from Windows driver versions,
+    /// while AMD and Intel report multi-part numeric versions as-is.
+    pub fn normalized_driver_version(&self) -> Option<String> {
+        match self.vendor {
+            Vendor::Nvidia => self.normalized_nvidia_version(),
+            Vendor::Amd | Vendor::Intel => {
+                NumericVersion::parse(self.driver_version.trim()).map(|version| version.to_string())
+            }
+            Vendor::Unknown => None,
+        }
+    }
+
     pub fn vendor_support_message(&self) -> String {
         if !self.physical {
             return "Virtual display adapter - driver updates are managed by its host software."
                 .to_string();
         }
         match self.vendor.download_url() {
+            Some(url) if self.vendor.supports_auto_update() => format!(
+                "Automatic driver updates are not available for {} GPUs in this environment. Download drivers from {url}",
+                self.vendor.label()
+            ),
             Some(url) => format!(
-                "Automatic driver lookup is only supported for NVIDIA GPUs. Download {} drivers from {url}",
+                "Automatic driver lookup is not available for {} GPUs. Download drivers from {url}",
                 self.vendor.label()
             ),
             None => "Automatic driver lookup is not available for this GPU vendor.".to_string(),

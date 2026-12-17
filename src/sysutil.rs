@@ -17,6 +17,32 @@ pub fn escape_powershell_single_quoted(value: &str) -> String {
     value.replace('\'', "''")
 }
 
+/// Return the CPU marketing name (for mapping integrated GPUs) on Windows.
+pub fn detect_cpu_name() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let output = hidden_command("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name)",
+            ])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if name.is_empty() { None } else { Some(name) }
+    }
+
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;

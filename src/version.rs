@@ -64,6 +64,7 @@ impl DriverVersion {
         Self::parse(raw).map(|v| v.to_string())
     }
 
+    #[cfg(test)]
     pub fn is_newer_than(self, other: Self) -> bool {
         self > other
     }
@@ -91,6 +92,83 @@ impl fmt::Display for DriverVersion {
         } else {
             write!(f, "{}.{}.{:02}", self.major, self.minor, self.patch)
         }
+    }
+}
+
+/// A generic dotted numeric version (e.g. AMD/Intel `32.0.101.9261` or Mesa
+/// `26.3.2`) compared component by component.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NumericVersion {
+    parts: Vec<u32>,
+}
+
+impl NumericVersion {
+    pub fn parse(input: &str) -> Option<Self> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for part in trimmed.split('.') {
+            if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            parts.push(part.parse::<u32>().ok()?);
+        }
+        while parts.len() > 1 && parts.last() == Some(&0) {
+            parts.pop();
+        }
+        Some(Self { parts })
+    }
+
+    /// Parse the leading dotted number from strings such as
+    /// `32.0.101.8976 - Q3.26`, `26.3.5+dfsg1`, or `Adrenalin 26.12.1`.
+    pub fn parse_loose(input: &str) -> Option<Self> {
+        let start = input.find(|c: char| c.is_ascii_digit())?;
+        let token: String = input[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        let token = token.trim_end_matches('.');
+        Self::parse(token)
+    }
+
+    #[cfg(test)]
+    pub fn is_newer_than(&self, other: &Self) -> bool {
+        self > other
+    }
+}
+
+impl Ord for NumericVersion {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let len = self.parts.len().max(other.parts.len());
+        for i in 0..len {
+            let a = self.parts.get(i).copied().unwrap_or(0);
+            let b = other.parts.get(i).copied().unwrap_or(0);
+            match a.cmp(&b) {
+                Ordering::Equal => continue,
+                ordering => return ordering,
+            }
+        }
+        Ordering::Equal
+    }
+}
+
+impl PartialOrd for NumericVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for NumericVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, part) in self.parts.iter().enumerate() {
+            if index > 0 {
+                f.write_str(".")?;
+            }
+            write!(f, "{part}")?;
+        }
+        Ok(())
     }
 }
 
@@ -185,5 +263,48 @@ mod tests {
         assert!(b < a);
         assert_eq!(a, c);
         assert!(a.is_newer_than(b));
+    }
+
+    #[test]
+    fn parses_and_compares_numeric_versions() {
+        let older = NumericVersion::parse("32.0.101.8976").unwrap();
+        let newer = NumericVersion::parse("32.0.101.9261").unwrap();
+        assert_eq!(newer.to_string(), "32.0.101.9261");
+        assert!(newer.is_newer_than(&older));
+        assert!(!older.is_newer_than(&newer));
+        assert_eq!(
+            NumericVersion::parse("32.0.101.9261.0").unwrap(),
+            NumericVersion::parse("32.0.101.9261").unwrap()
+        );
+        assert_eq!(
+            NumericVersion::parse("0026.03.2").unwrap().to_string(),
+            "26.3.2"
+        );
+        assert_eq!(NumericVersion::parse("not-a-version"), None);
+        assert_eq!(NumericVersion::parse(""), None);
+        assert_eq!(NumericVersion::parse("1..2"), None);
+    }
+
+    #[test]
+    fn parses_loose_numeric_versions() {
+        assert_eq!(
+            NumericVersion::parse_loose("32.0.101.8976 - Q3.26")
+                .unwrap()
+                .to_string(),
+            "32.0.101.8976"
+        );
+        assert_eq!(
+            NumericVersion::parse_loose("26.3.5+dfsg1")
+                .unwrap()
+                .to_string(),
+            "26.3.5"
+        );
+        assert_eq!(
+            NumericVersion::parse_loose("Adrenalin 26.12.1 WHQL")
+                .unwrap()
+                .to_string(),
+            "26.12.1"
+        );
+        assert_eq!(NumericVersion::parse_loose("not a version"), None);
     }
 }

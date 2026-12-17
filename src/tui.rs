@@ -13,8 +13,10 @@ use ratatui::widgets::{
 };
 use ratatui::{DefaultTerminal, Frame};
 
+use crate::driver::DriverInfo;
 use crate::error::AppResult;
-use crate::nvidia::{DriverInfo, make_download_client};
+use crate::gpu::Vendor;
+use crate::http::make_download_client;
 use crate::sysutil::format_bytes;
 use crate::updater::{
     GpuStatus, InstallOptions, UpdateStatus, check_gpus, default_download_dir,
@@ -218,7 +220,7 @@ impl App {
             return;
         };
 
-        let destination = download_destination(&self.download_dir, &driver);
+        let destination = download_destination(&self.download_dir, &driver, status.gpu.vendor);
         if !force && destination.exists() {
             let size = fs::metadata(&destination).map(|m| m.len()).unwrap_or(0);
             if size > 0 {
@@ -247,6 +249,7 @@ impl App {
             self.tx.clone(),
             index,
             driver,
+            status.gpu.vendor,
             self.download_dir.clone(),
             force,
         );
@@ -288,14 +291,14 @@ impl App {
         let Some(driver) = status.latest.clone() else {
             return;
         };
-        let destination = download_destination(&self.download_dir, &driver);
+        let destination = download_destination(&self.download_dir, &driver, status.gpu.vendor);
         if destination.exists() {
             self.launching_install = true;
             self.notice = Some(Notice::info(format!(
                 "Launching installer for {} (administrator permission required)...",
                 status.gpu.name
             )));
-            spawn_install(self.tx.clone(), index, destination);
+            spawn_install(self.tx.clone(), index, destination, status.gpu.vendor);
         } else {
             self.pending_install = Some(index);
             self.start_download(index, false);
@@ -527,11 +530,12 @@ fn spawn_download(
     tx: Sender<WorkerMsg>,
     index: usize,
     driver: DriverInfo,
+    vendor: Vendor,
     dir: PathBuf,
     force: bool,
 ) {
     thread::spawn(move || {
-        let destination = download_destination(&dir, &driver);
+        let destination = download_destination(&dir, &driver, vendor);
         if !force && destination.exists() {
             let size = fs::metadata(&destination).map(|m| m.len()).unwrap_or(0);
             if size > 0 {
@@ -605,9 +609,10 @@ fn spawn_download(
     });
 }
 
-fn spawn_install(tx: Sender<WorkerMsg>, index: usize, path: PathBuf) {
+fn spawn_install(tx: Sender<WorkerMsg>, index: usize, path: PathBuf, vendor: Vendor) {
     thread::spawn(move || {
-        let result = launch_installer(&path, &InstallOptions::default()).map_err(|e| e.to_string());
+        let result =
+            launch_installer(&path, &InstallOptions::default(), vendor).map_err(|e| e.to_string());
         let _ = tx.send(WorkerMsg::InstallFinished { index, result });
     });
 }
@@ -1043,7 +1048,7 @@ fn draw_details(frame: &mut Frame, app: &App, area: Rect) {
         top_lines.push(Line::from(release_spans));
 
         if !driver.download_url.trim().is_empty() {
-            let destination = download_destination(&app.download_dir, driver);
+            let destination = download_destination(&app.download_dir, driver, status.gpu.vendor);
             if destination.exists() {
                 top_lines.push(Line::from(vec![
                     label("Downloaded"),
@@ -1325,7 +1330,7 @@ fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
         let destination = status
             .latest
             .as_ref()
-            .map(|d| download_destination(&app.download_dir, d));
+            .map(|d| download_destination(&app.download_dir, d, status.gpu.vendor));
         if let Some(dest) = destination {
             if dest.exists() {
                 lines.push(Line::from(Span::styled(
@@ -1424,9 +1429,9 @@ fn draw_help(frame: &mut Frame, area: Rect) {
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         if cfg!(target_os = "linux") {
-            "Automatic package updates support NVIDIA GPUs on Arch-based and Debian-based distributions. AMD/Intel GPUs show the installed driver and vendor link."
+            "Automatic package updates support NVIDIA, AMD, and Intel GPUs on Arch-based and Debian-based distributions."
         } else {
-            "Automatic lookups support NVIDIA GPUs. AMD/Intel GPUs show the installed driver and vendor link."
+            "Automatic lookups support NVIDIA, AMD, and Intel GPUs."
         },
         Style::default().fg(MUTED),
     )));
@@ -1452,8 +1457,8 @@ fn draw_help(frame: &mut Frame, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::DriverInfo;
     use crate::gpu::{Gpu, Vendor};
-    use crate::nvidia::DriverInfo;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 

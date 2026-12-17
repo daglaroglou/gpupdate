@@ -1,7 +1,6 @@
-use std::time::Duration;
+use serde::Deserialize;
 
-use serde::{Deserialize, Serialize};
-
+use crate::driver::DriverInfo;
 use crate::error::{AppError, AppResult};
 use crate::gpu::Gpu;
 use crate::models::{NvidiaDriverResponse, url_decode};
@@ -11,26 +10,6 @@ pub const NVIDIA_AJAX_URL: &str =
 pub const NVIDIA_DRIVERS_PAGE_URL: &str = "https://www.nvidia.com/en-us/drivers/";
 /// NVIDIA OS id for 64-bit Windows 10 / Windows 11 ("Windows 11" in their API).
 const WINDOWS_64_OS_ID: &str = "57";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DriverInfo {
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    pub release_date: String,
-    pub file_size: String,
-    pub download_url: String,
-    pub details_url: String,
-    pub release_notes: String,
-    #[serde(default)]
-    pub is_beta: bool,
-    #[serde(default)]
-    pub is_whql: bool,
-    #[serde(default)]
-    pub product_family: Option<String>,
-    #[serde(default)]
-    pub os_name: Option<String>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NvidiaCatalogEntry {
@@ -69,28 +48,6 @@ struct RawCatalogEntry {
     d2: String,
     #[serde(default)]
     d4: String,
-}
-
-pub fn make_api_client() -> AppResult<reqwest::blocking::Client> {
-    Ok(reqwest::blocking::Client::builder()
-        .user_agent(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
-             (KHTML, like Gecko) Chrome/126.0 Safari/537.36 gpupdate/0.1",
-        )
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(45))
-        .build()?)
-}
-
-/// Client for large downloads: no overall timeout, only a connect timeout.
-pub fn make_download_client() -> AppResult<reqwest::blocking::Client> {
-    Ok(reqwest::blocking::Client::builder()
-        .user_agent(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
-             (KHTML, like Gecko) Chrome/126.0 Safari/537.36 gpupdate/0.1",
-        )
-        .connect_timeout(Duration::from_secs(20))
-        .build()?)
 }
 
 /// Download NVIDIA's product catalog page and parse the product -> lookup id

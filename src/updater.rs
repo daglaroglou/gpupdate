@@ -1,21 +1,30 @@
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::amd::{self, AmdCatalogEntry};
+use crate::driver::DriverInfo;
 use crate::error::{AppError, AppResult};
 use crate::gpu::{Gpu, Vendor, detect_gpus, reindex};
+use crate::http::make_api_client;
+use crate::intel;
 use crate::models::url_decode;
 use crate::nvidia::{
-    DriverInfo, NvidiaCatalogEntry, fetch_catalog, lookup_latest_driver, make_api_client,
+    NvidiaCatalogEntry, fetch_catalog as fetch_nvidia_catalog,
+    lookup_latest_driver as lookup_nvidia_driver,
 };
 use crate::package::{
-    DriverPackage, PackageCandidate, PackageManager, detect_distro, query_package_candidate,
+    DriverPackage, PackageCandidate, PackageManager, detect_distro, normalize_package_version,
+    query_package_candidate,
 };
 #[cfg(windows)]
 use crate::sysutil::{escape_powershell_single_quoted, hidden_command};
-use crate::version::DriverVersion;
+use crate::version::{DriverVersion, NumericVersion};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,6 +56,85 @@ impl GpuStatus {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VersionKey {
+    Nvidia(DriverVersion),
+    Numeric(NumericVersion),
+}
+
+impl VersionKey {
+    fn parse(vendor: Vendor, raw: &str) -> Option<Self> {
+        match vendor {
+            Vendor::Nvidia => DriverVersion::parse(raw).map(Self::Nvidia),
+            Vendor::Amd | Vendor::Intel => NumericVersion::parse_loose(raw).map(Self::Numeric),
+            Vendor::Unknown => None,
+        }
+    }
+
+    fn is_newer_than(&self, other: &Self) -> bool {
+        self > other
+    }
+}
+
+impl fmt::Display for VersionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Nvidia(version) => write!(f, "{version}"),
+            Self::Numeric(version) => write!(f, "{version}"),
+        }
+    }
+}
+
+impl Ord for VersionKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Nvidia(a), Self::Nvidia(b)) => a.cmp(b),
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            _ => Ordering::Equal,
+        }
+    }
+}
+
+impl PartialOrd for VersionKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn compare_driver_versions(
+    vendor: Vendor,
+    installed_raw: &str,
+    latest_raw: &str,
+) -> (UpdateStatus, Option<String>) {
+    match (
+        VersionKey::parse(vendor, installed_raw),
+        VersionKey::parse(vendor, latest_raw),
+    ) {
+        (Some(installed), Some(latest)) => {
+            if latest.is_newer_than(&installed) {
+                (
+                    UpdateStatus::UpdateAvailable,
+                    Some(format!("Update available: {installed} -> {latest}")),
+                )
+            } else {
+                (UpdateStatus::UpToDate, None)
+            }
+        }
+        (None, _) => (
+            UpdateStatus::Unknown,
+            Some(format!(
+                "Could not parse installed driver version '{installed_raw}'."
+            )),
+        ),
+        (_, None) => (
+            UpdateStatus::Unknown,
+            Some(format!(
+                "Could not parse latest driver version '{latest_raw}'."
+            )),
+        ),
+    }
+}
+
 /// Detect GPUs and query the latest driver for each supported one.
 pub fn check_gpus(include_virtual: bool) -> AppResult<Vec<GpuStatus>> {
     let all = detect_gpus()?;
@@ -61,16 +149,17 @@ pub fn check_gpus(include_virtual: bool) -> AppResult<Vec<GpuStatus>> {
     }
 
     let client = make_api_client()?;
-    let mut catalog: Option<Result<Vec<NvidiaCatalogEntry>, String>> = None;
+    let mut nvidia_catalog: Option<Result<Vec<NvidiaCatalogEntry>, String>> = None;
+    let mut amd_catalog: Option<Result<Vec<AmdCatalogEntry>, String>> = None;
     let mut results = Vec::with_capacity(gpus.len());
 
     for gpu in gpus {
-        let normalized = gpu.normalized_nvidia_version();
+        let normalized = gpu.normalized_driver_version();
         let installed_version = normalized
             .clone()
             .unwrap_or_else(|| gpu.driver_version.clone());
 
-        if !gpu.physical || gpu.vendor != Vendor::Nvidia {
+        if !gpu.physical || !gpu.vendor.supports_auto_update() {
             results.push(GpuStatus {
                 message: Some(gpu.vendor_support_message()),
                 gpu,
@@ -83,54 +172,58 @@ pub fn check_gpus(include_virtual: bool) -> AppResult<Vec<GpuStatus>> {
             continue;
         }
 
-        let catalog_result =
-            catalog.get_or_insert_with(|| fetch_catalog(&client).map_err(|e| e.to_string()));
-        let catalog_entries = match catalog_result {
-            Ok(entries) => entries,
-            Err(err) => {
-                results.push(GpuStatus {
-                    message: Some(format!("Failed to fetch NVIDIA driver catalog: {err}")),
-                    gpu,
-                    normalized_version: normalized,
-                    installed_version,
-                    latest: None,
-                    status: UpdateStatus::Error,
-                    package: None,
+        let lookup_result: Result<DriverInfo, String> = match gpu.vendor {
+            Vendor::Nvidia => {
+                let catalog_result = nvidia_catalog.get_or_insert_with(|| {
+                    fetch_nvidia_catalog(&client).map_err(|e| e.to_string())
                 });
-                continue;
+                match catalog_result {
+                    Ok(entries) => {
+                        lookup_nvidia_driver(&client, entries, &gpu).map_err(|e| e.to_string())
+                    }
+                    Err(err) => {
+                        results.push(GpuStatus {
+                            message: Some(format!("Failed to fetch NVIDIA driver catalog: {err}")),
+                            gpu,
+                            normalized_version: normalized,
+                            installed_version,
+                            latest: None,
+                            status: UpdateStatus::Error,
+                            package: None,
+                        });
+                        continue;
+                    }
+                }
             }
+            Vendor::Amd => {
+                let catalog_result = amd_catalog
+                    .get_or_insert_with(|| amd::fetch_catalog(&client).map_err(|e| e.to_string()));
+                match catalog_result {
+                    Ok(entries) => {
+                        amd::lookup_latest_driver(&client, entries, &gpu).map_err(|e| e.to_string())
+                    }
+                    Err(err) => {
+                        results.push(GpuStatus {
+                            message: Some(format!("Failed to fetch AMD driver catalog: {err}")),
+                            gpu,
+                            normalized_version: normalized,
+                            installed_version,
+                            latest: None,
+                            status: UpdateStatus::Error,
+                            package: None,
+                        });
+                        continue;
+                    }
+                }
+            }
+            Vendor::Intel => intel::lookup_latest_driver(&client, &gpu).map_err(|e| e.to_string()),
+            Vendor::Unknown => unreachable!("unsupported vendors are filtered above"),
         };
 
-        match lookup_latest_driver(&client, catalog_entries, &gpu) {
+        match lookup_result {
             Ok(driver) => {
-                let installed_keys = DriverVersion::parse(&gpu.driver_version);
-                let latest_key = DriverVersion::parse(&driver.version);
-                let (status, message) = match (installed_keys, latest_key) {
-                    (Some(installed), Some(latest)) => {
-                        if latest.is_newer_than(installed) {
-                            (
-                                UpdateStatus::UpdateAvailable,
-                                Some(format!("Update available: {} -> {}", installed, latest)),
-                            )
-                        } else {
-                            (UpdateStatus::UpToDate, None)
-                        }
-                    }
-                    (None, _) => (
-                        UpdateStatus::Unknown,
-                        Some(format!(
-                            "Could not parse installed driver version '{}'.",
-                            gpu.driver_version
-                        )),
-                    ),
-                    (_, None) => (
-                        UpdateStatus::Unknown,
-                        Some(format!(
-                            "Could not parse latest driver version '{}'.",
-                            driver.version
-                        )),
-                    ),
-                };
+                let (status, message) =
+                    compare_driver_versions(gpu.vendor, &gpu.driver_version, &driver.version);
                 results.push(GpuStatus {
                     gpu,
                     normalized_version: normalized,
@@ -143,7 +236,7 @@ pub fn check_gpus(include_virtual: bool) -> AppResult<Vec<GpuStatus>> {
             }
             Err(err) => {
                 results.push(GpuStatus {
-                    message: Some(err.to_string()),
+                    message: Some(err),
                     gpu,
                     normalized_version: normalized,
                     installed_version,
@@ -158,16 +251,16 @@ pub fn check_gpus(include_virtual: bool) -> AppResult<Vec<GpuStatus>> {
     Ok(results)
 }
 
-fn linux_driver_info(candidate: &PackageCandidate) -> DriverInfo {
+fn linux_driver_info(candidate: &PackageCandidate, vendor: Vendor) -> DriverInfo {
     let target = &candidate.target;
     DriverInfo {
         id: target.package.clone(),
-        name: format!("NVIDIA driver package ({})", target.package),
+        name: format!("{} driver package ({})", vendor.label(), target.package),
         version: target.candidate_version.clone(),
         release_date: candidate.release_date.clone().unwrap_or_default(),
         file_size: candidate.size.clone().unwrap_or_default(),
         download_url: String::new(),
-        details_url: target.manager.driver_guide_url().to_string(),
+        details_url: target.manager.driver_guide_url(vendor).to_string(),
         release_notes: candidate.description.clone(),
         is_beta: false,
         is_whql: false,
@@ -184,11 +277,11 @@ fn check_gpus_linux(gpus: Vec<Gpu>) -> Vec<GpuStatus> {
     let distro = detect_distro();
     let kernel_release = crate::linux::kernel_release().unwrap_or_default();
     let manager = PackageManager::from_family(distro.family);
-    let mut candidate: Option<Result<PackageCandidate, String>> = None;
+    let mut candidates: HashMap<Vendor, Result<PackageCandidate, String>> = HashMap::new();
     let mut results = Vec::with_capacity(gpus.len());
 
     for gpu in gpus {
-        let normalized = gpu.normalized_nvidia_version();
+        let normalized = gpu.normalized_driver_version();
         let installed_version = normalized.clone().unwrap_or_else(|| {
             if gpu.driver_version.trim().is_empty() {
                 "Not installed".to_string()
@@ -197,7 +290,7 @@ fn check_gpus_linux(gpus: Vec<Gpu>) -> Vec<GpuStatus> {
             }
         });
 
-        if !gpu.physical || gpu.vendor != Vendor::Nvidia {
+        if !gpu.physical || !gpu.vendor.supports_auto_update() {
             results.push(GpuStatus {
                 message: Some(gpu.vendor_support_message()),
                 gpu,
@@ -226,8 +319,8 @@ fn check_gpus_linux(gpus: Vec<Gpu>) -> Vec<GpuStatus> {
             continue;
         };
 
-        let candidate_result = candidate.get_or_insert_with(|| {
-            query_package_candidate(&distro, &kernel_release).map_err(|e| e.to_string())
+        let candidate_result = candidates.entry(gpu.vendor).or_insert_with(|| {
+            query_package_candidate(&distro, &kernel_release, gpu.vendor).map_err(|e| e.to_string())
         });
         let candidate = match candidate_result {
             Ok(candidate) => candidate.clone(),
@@ -248,14 +341,19 @@ fn check_gpus_linux(gpus: Vec<Gpu>) -> Vec<GpuStatus> {
             }
         };
 
-        let driver = linux_driver_info(&candidate);
-        let loaded_key = DriverVersion::parse(&gpu.driver_version);
+        let driver = linux_driver_info(&candidate, gpu.vendor);
+        let loaded_key = if gpu.vendor == Vendor::Nvidia {
+            VersionKey::parse(Vendor::Nvidia, &gpu.driver_version)
+        } else {
+            None
+        };
         let package_key = candidate
             .target
             .installed_package_version
             .as_deref()
-            .and_then(DriverVersion::parse);
-        let candidate_key = DriverVersion::parse(&candidate.target.candidate_version);
+            .and_then(|raw| normalize_package_version(raw, gpu.vendor))
+            .and_then(|version| VersionKey::parse(gpu.vendor, &version));
+        let candidate_key = VersionKey::parse(gpu.vendor, &candidate.target.candidate_version);
 
         let Some(candidate_key) = candidate_key else {
             results.push(GpuStatus {
@@ -273,25 +371,33 @@ fn check_gpus_linux(gpus: Vec<Gpu>) -> Vec<GpuStatus> {
             continue;
         };
 
-        let effective_installed = match (loaded_key, package_key) {
-            (Some(loaded), Some(package)) => Some(loaded.max(package)),
-            (Some(loaded), None) => Some(loaded),
-            (None, Some(package)) => Some(package),
+        let effective_installed = match (&loaded_key, &package_key) {
+            (Some(loaded), Some(package)) => Some(if loaded >= package {
+                loaded.clone()
+            } else {
+                package.clone()
+            }),
+            (Some(loaded), None) => Some(loaded.clone()),
+            (None, Some(package)) => Some(package.clone()),
             (None, None) => None,
         };
-        let display_installed = loaded_key.or(package_key);
-        let normalized_version = display_installed.map(|version| version.to_string());
+        let display_installed = loaded_key.clone().or(package_key.clone());
+        let normalized_version = display_installed
+            .as_ref()
+            .map(|version| version.to_string());
         let installed_version = normalized_version.clone().unwrap_or(installed_version);
 
         let (status, message) = match effective_installed {
             None => (
                 UpdateStatus::UpdateAvailable,
                 Some(format!(
-                    "NVIDIA driver is not installed; package {} {} is available.",
-                    candidate.target.package, candidate.target.candidate_version
+                    "{} driver is not installed; package {} {} is available.",
+                    gpu.vendor.label(),
+                    candidate.target.package,
+                    candidate.target.candidate_version
                 )),
             ),
-            Some(installed) if candidate_key.is_newer_than(installed) => (
+            Some(installed) if candidate_key.is_newer_than(&installed) => (
                 UpdateStatus::UpdateAvailable,
                 Some(format!(
                     "Update available: {installed} -> {candidate_key} (package {})",
@@ -299,14 +405,19 @@ fn check_gpus_linux(gpus: Vec<Gpu>) -> Vec<GpuStatus> {
                 )),
             ),
             Some(_) => {
-                let reboot_message = (package_key.is_some()
-                    && loaded_key.is_none_or(|loaded| loaded < candidate_key))
-                .then(|| {
-                    format!(
+                let reboot_message = if gpu.vendor == Vendor::Nvidia
+                    && package_key.is_some()
+                    && loaded_key
+                        .as_ref()
+                        .is_none_or(|loaded| loaded < &candidate_key)
+                {
+                    Some(format!(
                         "Driver package {} {} is installed; reboot to load the new driver.",
                         candidate.target.package, candidate.target.candidate_version
-                    )
-                });
+                    ))
+                } else {
+                    None
+                };
                 (UpdateStatus::UpToDate, reboot_message)
             }
         };
@@ -375,14 +486,22 @@ pub fn select_gpu<'a>(
         }
     }
 
-    let candidates: Vec<&GpuStatus> = statuses
+    let nvidia: Vec<&GpuStatus> = statuses
         .iter()
         .filter(|s| s.gpu.physical && s.gpu.vendor == Vendor::Nvidia)
         .collect();
+    let candidates: Vec<&GpuStatus> = if nvidia.is_empty() {
+        statuses
+            .iter()
+            .filter(|s| s.gpu.physical && s.gpu.vendor.supports_auto_update())
+            .collect()
+    } else {
+        nvidia
+    };
 
     if candidates.is_empty() {
         return Err(AppError::msg(format!(
-            "No NVIDIA GPU found. Automatic driver updates are only supported for NVIDIA GPUs. Detected GPUs: {}",
+            "No supported GPU found. Automatic driver updates are supported for NVIDIA, AMD, and Intel GPUs. Detected GPUs: {}",
             describe_gpus(statuses)
         )));
     }
@@ -418,7 +537,7 @@ pub fn default_download_dir() -> PathBuf {
         .join("gpupdate-downloads")
 }
 
-pub fn driver_file_name(driver: &DriverInfo) -> String {
+pub fn driver_file_name(driver: &DriverInfo, vendor: Vendor) -> String {
     let without_query = driver.download_url.split(['?', '#']).next().unwrap_or("");
     let last = without_query.rsplit('/').next().unwrap_or("");
     let decoded = url_decode(last);
@@ -437,14 +556,20 @@ pub fn driver_file_name(driver: &DriverInfo) -> String {
         } else {
             &driver.version
         };
-        format!("nvidia-driver-{version}.exe")
+        let prefix = match vendor {
+            Vendor::Nvidia => "nvidia",
+            Vendor::Amd => "amd",
+            Vendor::Intel => "intel",
+            Vendor::Unknown => "driver",
+        };
+        format!("{prefix}-driver-{version}.exe")
     } else {
         sanitized
     }
 }
 
-pub fn download_destination(dir: &Path, driver: &DriverInfo) -> PathBuf {
-    dir.join(driver_file_name(driver))
+pub fn download_destination(dir: &Path, driver: &DriverInfo, vendor: Vendor) -> PathBuf {
+    dir.join(driver_file_name(driver, vendor))
 }
 
 /// Download a file while reporting progress through `on_progress(downloaded, total)`.
@@ -510,11 +635,38 @@ pub struct InstallOptions {
     pub clean: bool,
 }
 
+/// Return the silent-mode arguments for the given vendor's installer.
+pub fn installer_silent_args(vendor: Vendor, options: &InstallOptions) -> Vec<String> {
+    match vendor {
+        Vendor::Nvidia => {
+            let mut args = vec!["-s".to_string()];
+            if options.clean {
+                args.push("-clean".to_string());
+            }
+            args.push("-noreboot".to_string());
+            args
+        }
+        Vendor::Amd => vec!["-install".to_string()],
+        Vendor::Intel => vec!["--overwrite".to_string(), "-s".to_string()],
+        Vendor::Unknown => {
+            let mut args = vec!["-s".to_string()];
+            if options.clean {
+                args.push("-clean".to_string());
+            }
+            args
+        }
+    }
+}
+
 /// Launch the downloaded installer with elevation.
 ///
 /// Returns `Some(exit_code)` when the command waits for the installer to finish
 /// (`silent` mode), or `None` when the interactive installer was launched.
-pub fn launch_installer(path: &Path, options: &InstallOptions) -> AppResult<Option<i32>> {
+pub fn launch_installer(
+    path: &Path,
+    options: &InstallOptions,
+    vendor: Vendor,
+) -> AppResult<Option<i32>> {
     if !path.exists() {
         return Err(AppError::msg(format!(
             "Installer not found: {}",
@@ -524,7 +676,7 @@ pub fn launch_installer(path: &Path, options: &InstallOptions) -> AppResult<Opti
 
     #[cfg(not(windows))]
     {
-        let _ = options;
+        let _ = (options, vendor);
         Err(AppError::msg(
             "Launching the installer is currently implemented for Windows only.",
         ))
@@ -541,11 +693,7 @@ pub fn launch_installer(path: &Path, options: &InstallOptions) -> AppResult<Opti
         let dir_ps = escape_powershell_single_quoted(&dir_str);
 
         let command = if options.silent {
-            let mut args = vec!["-s".to_string()];
-            if options.clean {
-                args.push("-clean".to_string());
-            }
-            args.push("-noreboot".to_string());
+            let args = installer_silent_args(vendor, options);
             let args_ps = args
                 .iter()
                 .map(|a| format!("'{}'", escape_powershell_single_quoted(a)))
@@ -656,11 +804,82 @@ mod tests {
             "https://us.download.nvidia.com/Windows/621.47/621.47-desktop-win10-win11-64bit-international-dch-whql.exe",
         );
         assert_eq!(
-            driver_file_name(&driver),
+            driver_file_name(&driver, Vendor::Nvidia),
             "621.47-desktop-win10-win11-64bit-international-dch-whql.exe"
         );
         let fallback = sample_driver("https://example.com/download?id=1");
-        assert_eq!(driver_file_name(&fallback), "nvidia-driver-621.47.exe");
+        assert_eq!(
+            driver_file_name(&fallback, Vendor::Nvidia),
+            "nvidia-driver-621.47.exe"
+        );
+        assert_eq!(
+            driver_file_name(&fallback, Vendor::Amd),
+            "amd-driver-621.47.exe"
+        );
+        assert_eq!(
+            driver_file_name(&fallback, Vendor::Intel),
+            "intel-driver-621.47.exe"
+        );
+        let mut amd = sample_driver("https://example.com/download?id=1");
+        amd.version = "32.0.32031.5009".into();
+        amd.download_url =
+            "https://drivers.amd.com/drivers/whql-amd-software-adrenalin-edition-26.12.1-win11-a.exe"
+                .into();
+        assert_eq!(
+            driver_file_name(&amd, Vendor::Amd),
+            "whql-amd-software-adrenalin-edition-26.12.1-win11-a.exe"
+        );
+    }
+
+    #[test]
+    fn builds_vendor_specific_silent_installer_arguments() {
+        let silent = InstallOptions {
+            silent: true,
+            clean: false,
+        };
+        assert_eq!(
+            installer_silent_args(Vendor::Nvidia, &silent),
+            vec!["-s", "-noreboot"]
+        );
+        let clean = InstallOptions {
+            silent: true,
+            clean: true,
+        };
+        assert_eq!(
+            installer_silent_args(Vendor::Nvidia, &clean),
+            vec!["-s", "-clean", "-noreboot"]
+        );
+        assert_eq!(
+            installer_silent_args(Vendor::Amd, &silent),
+            vec!["-install"]
+        );
+        assert_eq!(
+            installer_silent_args(Vendor::Intel, &silent),
+            vec!["--overwrite", "-s"]
+        );
+    }
+
+    #[test]
+    fn compares_versions_by_vendor() {
+        let (status, message) =
+            compare_driver_versions(Vendor::Amd, "32.0.32031.5009", "32.0.32031.5009");
+        assert_eq!(status, UpdateStatus::UpToDate);
+        assert_eq!(message, None);
+
+        let (status, message) =
+            compare_driver_versions(Vendor::Amd, "32.0.31000.1000", "32.0.32031.5009");
+        assert_eq!(status, UpdateStatus::UpdateAvailable);
+        assert_eq!(
+            message.as_deref(),
+            Some("Update available: 32.0.31000.1000 -> 32.0.32031.5009")
+        );
+
+        let (status, _) = compare_driver_versions(Vendor::Intel, "32.0.101.7095", "32.0.101.9261");
+        assert_eq!(status, UpdateStatus::UpdateAvailable);
+
+        let (status, message) = compare_driver_versions(Vendor::Nvidia, "32.0.16.2147", "621.47");
+        assert_eq!(status, UpdateStatus::UpToDate);
+        assert_eq!(message, None);
     }
 
     #[test]

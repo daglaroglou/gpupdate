@@ -8,8 +8,9 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
+use crate::gpu::Vendor;
 use crate::sysutil::format_bytes;
-use crate::version::DriverVersion;
+use crate::version::{DriverVersion, NumericVersion};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -59,15 +60,29 @@ impl PackageManager {
         }
     }
 
-    pub fn driver_guide_url(self) -> &'static str {
-        match self {
-            Self::Pacman => "https://wiki.archlinux.org/title/NVIDIA",
-            Self::Apt => "https://wiki.debian.org/NvidiaGraphicsDrivers",
+    pub fn driver_guide_url(self, vendor: Vendor) -> &'static str {
+        match vendor {
+            Vendor::Nvidia => match self {
+                Self::Pacman => "https://wiki.archlinux.org/title/NVIDIA",
+                Self::Apt => "https://wiki.debian.org/NvidiaGraphicsDrivers",
+            },
+            Vendor::Amd => match self {
+                Self::Pacman => "https://wiki.archlinux.org/title/AMDGPU",
+                Self::Apt => "https://wiki.debian.org/AtiHowTo",
+            },
+            Vendor::Intel => match self {
+                Self::Pacman => "https://wiki.archlinux.org/title/Intel_graphics",
+                Self::Apt => "https://wiki.debian.org/IntelGraphics",
+            },
+            Vendor::Unknown => match self {
+                Self::Pacman => "https://wiki.archlinux.org/title/Graphics",
+                Self::Apt => "https://wiki.debian.org/GraphicsCard",
+            },
         }
     }
 }
 
-/// A Linux NVIDIA driver package selected for installation.
+/// A Linux driver package stack selected for installation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriverPackage {
     pub manager: PackageManager,
@@ -270,6 +285,60 @@ pub fn arch_headers_package(kernel_release: &str) -> Option<&'static str> {
     }
 }
 
+fn installed_has(installed: &[(String, String)], name: &str) -> bool {
+    installed
+        .iter()
+        .any(|(installed_name, _)| installed_name == name)
+}
+
+fn installed_version_for(
+    installed: &[(String, String)],
+    primary: &str,
+    fallbacks: &[&str],
+) -> Option<String> {
+    if let Some((_, version)) = installed.iter().find(|(name, _)| name == primary) {
+        return Some(version.clone());
+    }
+    for fallback in fallbacks {
+        if let Some((_, version)) = installed.iter().find(|(name, _)| name == fallback) {
+            return Some(version.clone());
+        }
+    }
+    None
+}
+
+/// Choose the Arch driver package stack for the given vendor.
+///
+/// NVIDIA keeps the kernel-flavour-aware selection, while AMD and Intel use
+/// the Mesa userspace graphics stack.
+pub fn choose_arch_driver_packages(
+    kernel_release: &str,
+    installed: &[(String, String)],
+    vendor: Vendor,
+) -> (String, Vec<String>) {
+    match vendor {
+        Vendor::Nvidia | Vendor::Unknown => choose_arch_packages(kernel_release, installed),
+        Vendor::Amd => (
+            "mesa".to_string(),
+            vec!["vulkan-radeon".to_string(), "libva-mesa-driver".to_string()],
+        ),
+        Vendor::Intel => {
+            let mut extras = vec!["vulkan-intel".to_string()];
+            let va_driver = if installed_has(installed, "intel-media-driver-non-free") {
+                "intel-media-driver-non-free"
+            } else if installed_has(installed, "libva-mesa-driver")
+                && !installed_has(installed, "intel-media-driver")
+            {
+                "libva-mesa-driver"
+            } else {
+                "intel-media-driver"
+            };
+            extras.push(va_driver.to_string());
+            ("mesa".to_string(), extras)
+        }
+    }
+}
+
 /// Choose the Arch NVIDIA driver package, preferring an already installed
 /// driver package and otherwise matching the running kernel flavour.
 pub fn choose_arch_packages(
@@ -404,9 +473,73 @@ pub fn choose_apt_package(installed: &[(String, String)], available: &[String]) 
         .unwrap_or_else(|| "nvidia-driver".to_string())
 }
 
-/// Normalise a distro package version such as `570.124.04-1` or
-/// `1:535.183.01-1~deb12u1` into a comparable driver version.
-pub fn normalize_package_version(raw: &str) -> Option<String> {
+fn choose_apt_driver_packages_for_vendor(
+    installed: &[(String, String)],
+    available: &[String],
+    vendor: Vendor,
+) -> (String, Vec<String>) {
+    let available_has = |name: &str| available.iter().any(|candidate| candidate == name);
+    match vendor {
+        Vendor::Nvidia | Vendor::Unknown => (choose_apt_package(installed, available), Vec::new()),
+        Vendor::Amd => {
+            let mut extras = Vec::new();
+            for name in ["mesa-vulkan-drivers", "mesa-va-drivers"] {
+                if available_has(name) {
+                    extras.push(name.to_string());
+                }
+            }
+            ("libgl1-mesa-dri".to_string(), extras)
+        }
+        Vendor::Intel => {
+            let mut extras = Vec::new();
+            for name in ["mesa-vulkan-drivers", "mesa-va-drivers"] {
+                if available_has(name) {
+                    extras.push(name.to_string());
+                }
+            }
+
+            let mut add_driver = |name: &str| {
+                if available_has(name) && !extras.iter().any(|existing| existing == name) {
+                    extras.push(name.to_string());
+                }
+            };
+
+            if installed_has(installed, "intel-media-va-driver-non-free")
+                && available_has("intel-media-va-driver-non-free")
+            {
+                add_driver("intel-media-va-driver-non-free");
+            } else if available_has("intel-media-va-driver") {
+                add_driver("intel-media-va-driver");
+            } else if available_has("i965-va-driver") {
+                add_driver("i965-va-driver");
+            }
+
+            if installed_has(installed, "intel-media-va-driver-non-free") {
+                add_driver("intel-media-va-driver-non-free");
+            }
+            if installed_has(installed, "i965-va-driver") {
+                add_driver("i965-va-driver");
+            }
+            if installed_has(installed, "intel-gpu-tools") {
+                add_driver("intel-gpu-tools");
+            }
+            ("libgl1-mesa-dri".to_string(), extras)
+        }
+    }
+}
+
+pub fn choose_apt_driver_packages(
+    installed: &[(String, String)],
+    available: &[String],
+    vendor: Vendor,
+) -> (String, Vec<String>) {
+    choose_apt_driver_packages_for_vendor(installed, available, vendor)
+}
+
+/// Normalise a distro package version such as `570.124.04-1`,
+/// `1:535.183.01-1~deb12u1`, or Mesa `26.3.5+dfsg1-1` into a comparable
+/// driver version for the given vendor.
+pub fn normalize_package_version(raw: &str, vendor: Vendor) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -426,7 +559,14 @@ pub fn normalize_package_version(raw: &str) -> Option<String> {
         }
         _ => without_epoch,
     };
-    DriverVersion::normalize(upstream)
+    match vendor {
+        Vendor::Nvidia => DriverVersion::normalize(upstream),
+        Vendor::Amd | Vendor::Intel => {
+            NumericVersion::parse_loose(upstream).map(|version| version.to_string())
+        }
+        Vendor::Unknown => DriverVersion::normalize(upstream)
+            .or_else(|| NumericVersion::parse_loose(upstream).map(|version| version.to_string())),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -601,10 +741,14 @@ fn run_capture(program: &str, args: &[&str]) -> AppResult<String> {
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-fn query_pacman(distro: &Distro, kernel_release: &str) -> AppResult<PackageCandidate> {
+fn query_pacman(
+    distro: &Distro,
+    kernel_release: &str,
+    vendor: Vendor,
+) -> AppResult<PackageCandidate> {
     let installed_output = run_capture("pacman", &["-Q"])?;
     let installed = parse_installed_pairs(&installed_output);
-    let (package, extra_packages) = choose_arch_packages(kernel_release, &installed);
+    let (package, extra_packages) = choose_arch_driver_packages(kernel_release, &installed, vendor);
 
     let info_output = run_capture("pacman", &["-Si", &package]).map_err(|err| {
         AppError::msg(format!(
@@ -613,16 +757,17 @@ fn query_pacman(distro: &Distro, kernel_release: &str) -> AppResult<PackageCandi
     })?;
     let info = parse_pacman_info(&info_output)
         .ok_or_else(|| AppError::msg(format!("Could not parse `pacman -Si {package}` output.")))?;
-    let candidate_version = normalize_package_version(&info.version).ok_or_else(|| {
+    let candidate_version = normalize_package_version(&info.version, vendor).ok_or_else(|| {
         AppError::msg(format!(
             "Could not parse driver version from package version '{}'.",
             info.version
         ))
     })?;
-    let installed_package_version = installed
-        .iter()
-        .find(|(name, _)| name == &package)
-        .map(|(_, version)| version.clone());
+    let mesa_fallbacks: &[&str] = match vendor {
+        Vendor::Amd | Vendor::Intel => &["mesa", "vulkan-radeon", "vulkan-intel"],
+        Vendor::Nvidia | Vendor::Unknown => &[],
+    };
+    let installed_package_version = installed_version_for(&installed, &package, mesa_fallbacks);
 
     Ok(PackageCandidate {
         target: DriverPackage {
@@ -641,7 +786,12 @@ fn query_pacman(distro: &Distro, kernel_release: &str) -> AppResult<PackageCandi
     })
 }
 
-fn query_apt(distro: &Distro) -> AppResult<PackageCandidate> {
+fn apt_policy_candidate(package: &str) -> Option<String> {
+    let output = run_capture("apt-cache", &["policy", package]).ok()?;
+    parse_apt_policy(&output).candidate
+}
+
+fn query_apt(distro: &Distro, vendor: Vendor) -> AppResult<PackageCandidate> {
     let installed = Command::new("dpkg-query")
         .args(["-W", "-f=${Status}\t${Package}\t${Version}\n"])
         .env("LC_ALL", "C")
@@ -651,23 +801,64 @@ fn query_apt(distro: &Distro) -> AppResult<PackageCandidate> {
         .map(|output| parse_dpkg_installed(&String::from_utf8_lossy(&output.stdout)))
         .unwrap_or_default();
 
-    let names_output = run_capture("apt-cache", &["pkgnames", "nvidia-driver"])?;
-    let available: Vec<String> = names_output
-        .lines()
-        .map(|line| line.trim().to_string())
-        .filter(|line| !line.is_empty())
-        .collect();
-    let package = choose_apt_package(&installed, &available);
+    let (package, extra_packages, candidate_raw) = match vendor {
+        Vendor::Nvidia | Vendor::Unknown => {
+            let names_output = run_capture("apt-cache", &["pkgnames", "nvidia-driver"])?;
+            let available: Vec<String> = names_output
+                .lines()
+                .map(|line| line.trim().to_string())
+                .filter(|line| !line.is_empty())
+                .collect();
+            let package = choose_apt_package(&installed, &available);
 
-    let policy_output = run_capture("apt-cache", &["policy", &package])?;
-    let policy = parse_apt_policy(&policy_output);
-    let candidate_raw = policy.candidate.ok_or_else(|| {
-        AppError::msg(format!(
-            "apt has no installation candidate for package '{package}'. \
-             Enable the non-free/restricted repository or run `sudo apt-get update`."
-        ))
-    })?;
-    let candidate_version = normalize_package_version(&candidate_raw).ok_or_else(|| {
+            let policy_output = run_capture("apt-cache", &["policy", &package])?;
+            let policy = parse_apt_policy(&policy_output);
+            let candidate_raw = policy.candidate.ok_or_else(|| {
+                AppError::msg(format!(
+                    "apt has no installation candidate for package '{package}'. \
+                     Enable the non-free/restricted repository or run `sudo apt-get update`."
+                ))
+            })?;
+            (package, Vec::new(), candidate_raw)
+        }
+        Vendor::Amd | Vendor::Intel => {
+            const AMD_PACKAGES: &[&str] =
+                &["libgl1-mesa-dri", "mesa-vulkan-drivers", "mesa-va-drivers"];
+            const INTEL_PACKAGES: &[&str] = &[
+                "libgl1-mesa-dri",
+                "mesa-vulkan-drivers",
+                "mesa-va-drivers",
+                "intel-media-va-driver-non-free",
+                "intel-media-va-driver",
+                "i965-va-driver",
+                "intel-gpu-tools",
+            ];
+            let candidate_packages = if vendor == Vendor::Amd {
+                AMD_PACKAGES
+            } else {
+                INTEL_PACKAGES
+            };
+            let mut candidates: HashMap<&'static str, String> = HashMap::new();
+            for name in candidate_packages {
+                if let Some(candidate) = apt_policy_candidate(name) {
+                    candidates.insert(*name, candidate);
+                }
+            }
+            let available: Vec<String> =
+                candidates.keys().map(|name| (*name).to_string()).collect();
+            let (package, extra_packages) =
+                choose_apt_driver_packages_for_vendor(&installed, &available, vendor);
+            let candidate_raw = candidates.get(package.as_str()).cloned().ok_or_else(|| {
+                AppError::msg(format!(
+                    "apt has no installation candidate for package '{package}'. \
+                     Run `sudo apt-get update` or enable the required graphics repositories."
+                ))
+            })?;
+            (package, extra_packages, candidate_raw)
+        }
+    };
+
+    let candidate_version = normalize_package_version(&candidate_raw, vendor).ok_or_else(|| {
         AppError::msg(format!(
             "Could not parse driver version from package version '{candidate_raw}'."
         ))
@@ -690,16 +881,19 @@ fn query_apt(distro: &Distro) -> AppResult<PackageCandidate> {
         ),
         None => (String::new(), None),
     };
-    let installed_package_version = installed
-        .iter()
-        .find(|(name, _)| name == &package)
-        .map(|(_, version)| version.clone());
+    let mesa_fallbacks: &[&str] = match vendor {
+        Vendor::Amd | Vendor::Intel => {
+            &["libgl1-mesa-dri", "mesa-vulkan-drivers", "mesa-va-drivers"]
+        }
+        Vendor::Nvidia | Vendor::Unknown => &[],
+    };
+    let installed_package_version = installed_version_for(&installed, &package, mesa_fallbacks);
 
     Ok(PackageCandidate {
         target: DriverPackage {
             manager: PackageManager::Apt,
             package,
-            extra_packages: Vec::new(),
+            extra_packages,
             candidate_version,
             candidate_package_version: candidate_raw,
             installed_package_version,
@@ -712,15 +906,16 @@ fn query_apt(distro: &Distro) -> AppResult<PackageCandidate> {
     })
 }
 
-/// Query the distribution package manager for the NVIDIA driver package
-/// appropriate for this system.
+/// Query the distribution package manager for the driver package stack
+/// appropriate for the given vendor on this system.
 pub fn query_package_candidate(
     distro: &Distro,
     kernel_release: &str,
+    vendor: Vendor,
 ) -> AppResult<PackageCandidate> {
     match PackageManager::from_family(distro.family) {
-        Some(PackageManager::Pacman) => query_pacman(distro, kernel_release),
-        Some(PackageManager::Apt) => query_apt(distro),
+        Some(PackageManager::Pacman) => query_pacman(distro, kernel_release, vendor),
+        Some(PackageManager::Apt) => query_apt(distro, vendor),
         None => Err(AppError::msg(format!(
             "Linux package installation is supported on Arch-based and Debian-based distributions; detected '{}'.",
             distro.name()
@@ -988,22 +1183,117 @@ VERSION="24.06 \"Gemini\""
     #[test]
     fn normalizes_package_versions() {
         assert_eq!(
-            normalize_package_version("570.124.04-1").as_deref(),
+            normalize_package_version("570.124.04-1", Vendor::Nvidia).as_deref(),
             Some("570.124.04")
         );
         assert_eq!(
-            normalize_package_version("535.183.01-1~deb12u1").as_deref(),
+            normalize_package_version("535.183.01-1~deb12u1", Vendor::Nvidia).as_deref(),
             Some("535.183.01")
         );
         assert_eq!(
-            normalize_package_version("1:535.183.01-1~deb12u1").as_deref(),
+            normalize_package_version("1:535.183.01-1~deb12u1", Vendor::Nvidia).as_deref(),
             Some("535.183.01")
         );
         assert_eq!(
-            normalize_package_version("550.90.07-0ubuntu1").as_deref(),
+            normalize_package_version("550.90.07-0ubuntu1", Vendor::Nvidia).as_deref(),
             Some("550.90.07")
         );
-        assert_eq!(normalize_package_version("not-a-version"), None);
+        assert_eq!(
+            normalize_package_version("not-a-version", Vendor::Nvidia),
+            None
+        );
+        assert_eq!(
+            normalize_package_version("26.3.2-2", Vendor::Amd).as_deref(),
+            Some("26.3.2")
+        );
+        assert_eq!(
+            normalize_package_version("1:26.3.5+dfsg1-1", Vendor::Intel).as_deref(),
+            Some("26.3.5")
+        );
+        assert_eq!(
+            normalize_package_version("2.4.1+dfsg1-2", Vendor::Intel).as_deref(),
+            Some("2.4.1")
+        );
+    }
+
+    #[test]
+    fn chooses_arch_amd_and_intel_packages() {
+        assert_eq!(
+            choose_arch_driver_packages("6.12.1-arch1-1", &[], Vendor::Amd),
+            (
+                "mesa".to_string(),
+                vec!["vulkan-radeon".to_string(), "libva-mesa-driver".to_string()]
+            )
+        );
+        let intel = choose_arch_driver_packages("6.12.1-arch1-1", &[], Vendor::Intel);
+        assert_eq!(
+            intel,
+            (
+                "mesa".to_string(),
+                vec!["vulkan-intel".to_string(), "intel-media-driver".to_string()]
+            )
+        );
+        let intel_nonfree_installed = vec![(
+            "intel-media-driver-non-free".to_string(),
+            "25.1.0-1".to_string(),
+        )];
+        let intel =
+            choose_arch_driver_packages("6.12.1-arch1-1", &intel_nonfree_installed, Vendor::Intel);
+        assert_eq!(intel.1, vec!["vulkan-intel", "intel-media-driver-non-free"]);
+        let intel_va_mesa = vec![("libva-mesa-driver".to_string(), "26.3.2-1".to_string())];
+        let intel = choose_arch_driver_packages("6.12.1-arch1-1", &intel_va_mesa, Vendor::Intel);
+        assert_eq!(intel.1, vec!["vulkan-intel", "libva-mesa-driver"]);
+    }
+
+    #[test]
+    fn chooses_apt_amd_and_intel_packages() {
+        let available = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_string()).collect()
+        };
+        let amd_available =
+            available(&["libgl1-mesa-dri", "mesa-vulkan-drivers", "mesa-va-drivers"]);
+        assert_eq!(
+            choose_apt_driver_packages(&[], &amd_available, Vendor::Amd),
+            (
+                "libgl1-mesa-dri".to_string(),
+                vec![
+                    "mesa-vulkan-drivers".to_string(),
+                    "mesa-va-drivers".to_string()
+                ]
+            )
+        );
+
+        let intel_available = available(&[
+            "libgl1-mesa-dri",
+            "mesa-vulkan-drivers",
+            "mesa-va-drivers",
+            "intel-media-va-driver",
+            "i965-va-driver",
+            "intel-gpu-tools",
+        ]);
+        let (package, extras) = choose_apt_driver_packages(&[], &intel_available, Vendor::Intel);
+        assert_eq!(package, "libgl1-mesa-dri");
+        assert_eq!(
+            extras,
+            vec![
+                "mesa-vulkan-drivers".to_string(),
+                "mesa-va-drivers".to_string(),
+                "intel-media-va-driver".to_string()
+            ]
+        );
+
+        let installed_nonfree = vec![(
+            "intel-media-va-driver-non-free".to_string(),
+            "26.3.5+dfsg1-1".to_string(),
+        )];
+        let nonfree_available = available(&[
+            "libgl1-mesa-dri",
+            "intel-media-va-driver-non-free",
+            "intel-media-va-driver",
+        ]);
+        let (_, extras) =
+            choose_apt_driver_packages(&installed_nonfree, &nonfree_available, Vendor::Intel);
+        assert_eq!(extras, vec!["intel-media-va-driver-non-free"]);
     }
 
     #[test]
