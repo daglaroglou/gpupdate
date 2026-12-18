@@ -7,20 +7,22 @@
 
 A Windows and Linux GPU driver updater written in Rust with a clean command-line interface and an interactive terminal UI.
 
-On Windows, `gpupdate` detects display adapters, looks up the latest NVIDIA driver, compares it with the installed version, downloads the installer, and can launch it with administrator rights. On Linux, it detects PCI display devices through sysfs, checks the distribution's NVIDIA package candidate, and installs updates with the appropriate package manager (pacman on Arch-based distributions, apt on Debian-based distributions).
+On Windows, `gpupdate` detects display adapters, looks up the latest NVIDIA, AMD, or Intel driver, compares it with the installed version, downloads the installer, and can launch it with administrator rights. On Linux, it detects PCI display devices through sysfs, checks the distribution's driver package candidate for NVIDIA, AMD, or Intel, and installs updates with the appropriate package manager (pacman on Arch-based distributions, apt on Debian-based distributions).
 
 ## Features
 
 - **Cross-platform GPU detection**: WMI/CIM (`Win32_VideoController`) on Windows and sysfs PCI scanning (`/sys/bus/pci/devices`, display class `0x03xxxx`) on Linux, with friendly device names from `lspci` when available.
 - **NVIDIA driver lookup on Windows**: uses NVIDIA's official Feature Lookup, product catalog, and manual driver lookup services.
-- **Distro-aware NVIDIA updates on Linux**: selects the right package using `pacman` metadata on Arch-based distributions or `apt-cache`/`dpkg-query` on Debian/Ubuntu, including kernel headers for DKMS packages.
-- **Version comparison**: normalises Windows driver versions such as `32.0.16.2147` to `621.47`, and compares three-part Linux versions such as `570.86.16` and `550.54.14`.
+- **AMD driver lookup on Windows**: reads the AMD driver catalog, matches the adapter (or Ryzen CPU for integrated Radeon graphics) to its product page, parses the Windows 11/10 download article, and reads the Windows Driver Store version from the release notes.
+- **Intel driver lookup on Windows**: maps Arc, Arc Pro, and 6th–14th Gen processor graphics to Intel Download Center family pages and parses version, release date, size, installer URL, and release notes.
+- **Distro-aware updates on Linux**: selects the right package using `pacman` metadata on Arch-based distributions or `apt-cache`/`dpkg-query` on Debian/Ubuntu, including kernel headers for NVIDIA DKMS packages and the Mesa userspace stack for AMD and Intel.
+- **Version comparison**: normalises NVIDIA Windows driver versions such as `32.0.16.2147` to `621.47`, compares three-part NVIDIA Linux versions such as `570.86.16`, and compares AMD/Intel Windows driver versions (such as `32.0.101.9261`) and Mesa package versions numerically.
 - **Installer download (Windows)**: saves to `%USERPROFILE%\Downloads` (or a custom folder) with a progress bar, `.part` safety, and resume-free re-use of existing files unless `--force` is given.
-- **Elevated installation (Windows)**: launches the installer through the Windows UAC prompt, supporting interactive and silent (`-s [-clean] -noreboot`) modes.
-- **Package installation (Linux)**: installs the selected NVIDIA driver package with `pacman -S --needed --noconfirm` or `apt-get update` followed by `apt-get install -y`, using `sudo`, `doas`, or direct execution when already root.
+- **Elevated installation (Windows)**: launches the installer through the Windows UAC prompt, supporting interactive and silent modes (NVIDIA `-s [-clean] -noreboot`, AMD `-install`, Intel `--overwrite -s`).
+- **Package installation (Linux)**: installs the selected NVIDIA, AMD, or Intel driver packages with `pacman -S --needed --noconfirm` or `apt-get update` followed by `apt-get install -y`, using `sudo`, `doas`, or direct execution when already root.
 - **Interactive TUI** (`gpupdate ui`): GPU list, driver/package details, release notes, download progress on Windows, and install confirmation. On Linux it restores the terminal before running the package manager and re-enters the UI afterwards.
 - **Machine-readable output**: `--json` for `check` and `gpus`, including the selected Linux package details.
-- **Other vendors**: AMD and Intel GPUs are detected and reported with their installed driver/kernel version and a link to the vendor's driver page. Automatic lookup/updates are NVIDIA-only. Virtual display adapters are hidden by default and can be shown with `--all`.
+- **Other vendors**: Unknown GPUs are detected and reported with their installed driver/kernel version and a link to the vendor's driver page. Virtual display adapters are hidden by default and can be shown with `--all`.
 
 ## Requirements
 
@@ -28,7 +30,7 @@ On Windows, `gpupdate` detects display adapters, looks up the latest NVIDIA driv
   - Arch-based distributions using `pacman` (Arch, EndeavourOS, CachyOS, Manjaro, etc.)
   - Debian/Ubuntu-based distributions using `apt`/`dpkg`
   - Other Linux distributions still get GPU detection and reporting, but automatic package installation requires one of the two families above.
-- NVIDIA GPUs for automatic update checks (AMD/Intel are detected for manual updates).
+- NVIDIA, AMD, or Intel GPU for automatic update checks. Other adapters are detected and reported as unsupported.
 - On Linux: `sudo` or `doas` when not running as root, and `lspci` (from `pciutils`) is optional for friendly adapter names.
 - For building: Rust 1.88+ (edition 2024) with Cargo.
 
@@ -113,11 +115,15 @@ src/
   tui.rs       Interactive terminal UI (ratatui)
   updater.rs   Check, download, install, and GPU selection logic
   nvidia.rs    Windows NVIDIA catalog and driver lookup
+  amd.rs       Windows AMD catalog, product page, and release notes parsing
+  intel.rs     Windows Intel Download Center driver family parsing
+  driver.rs    Shared driver metadata model
+  http.rs      HTTP clients and browser-like request headers
   gpu.rs       Cross-platform GPU model and Windows display adapter detection
   linux.rs     Linux sysfs/lspci GPU detection and driver version discovery
   package.rs   Linux distro detection and pacman/apt package workflows
-  version.rs   NVIDIA version parsing and comparison
-  models.rs    NVIDIA API response models and decoding helpers
+  version.rs   Version parsing and comparison for all vendors
+  models.rs    NVIDIA API response models and HTML/decoding helpers
   error.rs     Error types
   sysutil.rs   Platform helpers and byte formatting
 .github/
@@ -163,10 +169,10 @@ gpupdate check --all
 ```
 
 - `--gpu <INDEX|NAME>` checks a single GPU (1-based index or case-insensitive name substring).
-- `--json` prints the full result list as JSON. On Linux each NVIDIA status includes the selected package and candidate version.
+- `--json` prints the full result list as JSON. On Linux each supported status includes the selected package and candidate version.
 - `--all` includes virtual/software display adapters.
 
-Exit status is non-zero if any GPU check ended in an error. Unsupported (non-NVIDIA) GPUs do not cause a failure.
+Exit status is non-zero if any GPU check ended in an error. Unsupported (unknown vendor or virtual) GPUs do not cause a failure.
 
 ### List GPUs
 
@@ -186,7 +192,7 @@ gpupdate download --force
 gpupdate download --dry-run
 ```
 
-Without `--gpu`, the first NVIDIA GPU with an update is selected (or the first NVIDIA GPU if none has an update). Existing installers in the download folder are re-used unless `--force` / `-f` is passed. `--dry-run` prints the URL and destination without downloading.
+Without `--gpu`, the first supported GPU with an update is selected (preferring NVIDIA when present), or the first supported GPU if none has an update. Existing installers in the download folder are re-used unless `--force` / `-f` is passed. `--dry-run` prints the URL and destination without downloading.
 
 On Linux there is no standalone installer download because drivers are installed from distribution repositories. `gpupdate download` explains this; `gpupdate download --dry-run` previews the selected package and package manager command instead.
 
@@ -204,20 +210,20 @@ gpupdate install --dry-run
 **Windows** — the installer is downloaded first if it is not already present, then launched via Windows UAC elevation.
 
 - Without `--yes` / `-y`, `gpupdate` asks for confirmation. If stdin is not an interactive terminal, it refuses to launch the installer.
-- Default mode runs the normal NVIDIA installer UI.
-- `--silent` runs the installer with `-s -noreboot` and waits for completion.
-- `--clean` adds `-clean` (only has an effect in silent mode).
+- Default mode runs the normal vendor installer UI.
+- `--silent` runs the installer with vendor-specific silent flags and waits for completion: NVIDIA `-s -noreboot`, AMD `-install`, Intel `--overwrite -s`.
+- `--clean` adds `-clean` for NVIDIA installers (only has an effect in silent mode) and returns an error for AMD/Intel.
 - `--dry-run` shows what would be downloaded and launched without doing it.
 
-**Linux** — `gpupdate install` checks the distribution package repository and installs the NVIDIA driver package directly with the system package manager after confirmation.
+**Linux** — `gpupdate install` checks the distribution package repository and installs the NVIDIA, AMD, or Intel driver package stack directly with the system package manager after confirmation.
 
-- Arch-based: selects an already-installed NVIDIA driver package if present, otherwise `nvidia-lts` for `-lts` kernels, `nvidia-dkms` for `-zen`/`-hardened`/`-rt` kernels, or `nvidia`. A matching `linux-*-headers` package is added for DKMS packages when derivable and not already installed. Installs with `pacman -S --needed --noconfirm`.
-- Debian/Ubuntu: selects an already-installed `nvidia-driver`/`nvidia-driver-<branch>` package if present, otherwise `nvidia-driver` when available, or the highest `nvidia-driver-<digits>` package from the apt cache. Installs with `apt-get update` then `apt-get install -y`.
+- Arch-based: for NVIDIA, selects an already-installed driver package if present, otherwise `nvidia-lts` for `-lts` kernels, `nvidia-dkms` for `-zen`/`-hardened`/`-rt` kernels, or `nvidia`; a matching `linux-*-headers` package is added for DKMS packages when derivable and not already installed. AMD installs `mesa` with `vulkan-radeon` and `libva-mesa-driver`. Intel installs `mesa` with `vulkan-intel` and `intel-media-driver` (or `intel-media-driver-non-free` / `libva-mesa-driver` depending on what is already installed). Installs with `pacman -S --needed --noconfirm`.
+- Debian/Ubuntu: for NVIDIA, selects an already-installed `nvidia-driver`/`nvidia-driver-<branch>` package if present, otherwise `nvidia-driver` when available, or the highest `nvidia-driver-<digits>` package from the apt cache. AMD installs `libgl1-mesa-dri` with `mesa-vulkan-drivers` and `mesa-va-drivers`. Intel installs `libgl1-mesa-dri` with `mesa-vulkan-drivers`, `mesa-va-drivers`, and the available Intel VA-API driver (`intel-media-va-driver-non-free`, `intel-media-va-driver`, or `i965-va-driver`). Installs with `apt-get update` then `apt-get install -y`.
 - Uses `sudo` or `doas` when not running as root; runs the package manager directly when effective UID is 0.
 - `--silent` sets `DEBIAN_FRONTEND=noninteractive` for apt installs. Pacman commands always run with `--noconfirm` as part of the package workflow.
 - `--clean` is Windows-only and returns a clear error on Linux.
 - `--dry-run` shows the selected distro, package, version, and package manager commands without installing.
-- AMD/Intel and unsupported distributions are reported as unsupported for automatic package installation; use the vendor guide link printed by `check` or the TUI.
+- Unsupported distributions are reported as unsupported for automatic package installation; use the vendor guide link printed by `check` or the TUI.
 
 > **Note:** Reboot after installing or updating a driver so the new kernel module is loaded. On Windows, installers are launched with `-noreboot`.
 
@@ -252,10 +258,10 @@ A confirmation dialog is shown before installing. Sending `y` proceeds; `n` or `
 
 1. Display adapters are queried with PowerShell `Get-CimInstance Win32_VideoController`.
 2. Physical adapters are identified by PCI PNP device IDs (`VEN_`, `DEV_`, `SUBSYS_`); virtual adapters are filtered unless `--all` is used.
-3. For NVIDIA GPUs, the device ID is mapped to NVIDIA's product family via `FeatureLookup`.
-4. The NVIDIA driver page catalog is parsed to resolve product series/product ids (`psid`, `pfid`) for the desktop/catalog lookup (64-bit Windows 10/11, `osID=57`).
-5. `DriverManualLookup` returns the latest WHQL DCH driver, including download URL, size, release date, and release notes.
-6. The installed Windows driver version is converted to the NVIDIA marketing version and compared numerically with the latest version.
+3. For NVIDIA GPUs, the device ID is mapped to NVIDIA's product family via `FeatureLookup`. The NVIDIA driver page catalog is parsed to resolve product series/product ids (`psid`, `pfid`) for the desktop/catalog lookup (64-bit Windows 10/11, `osID=57`), and `DriverManualLookup` returns the latest WHQL DCH driver, including download URL, size, release date, and release notes.
+4. For AMD GPUs, the embedded product catalog on AMD's drivers page is parsed and matched against the adapter name (or the Ryzen CPU for integrated Radeon graphics). The product's Windows 11/10 download article supplies the installer URL, size, and date, and the linked release notes supply the Windows Driver Store version.
+5. For Intel GPUs, the adapter name selects an Intel Download Center family page (Arc, Arc Pro, 6th–14th Gen processor graphics, or Core Ultra). The page supplies the driver version, release date, size, installer URL, and release notes.
+6. Installed driver versions are normalized and compared numerically with the latest vendor versions.
 7. The installer is streamed to disk with progress reporting, then launched elevated with `Start-Process -Verb RunAs`.
 
 ### Linux
@@ -270,12 +276,12 @@ A confirmation dialog is shown before installing. Sending `y` proceeds; `n` or `
 
 ## Troubleshooting
 
-- **"No NVIDIA GPU found"**: automatic updates are only available for NVIDIA adapters. Run `gpupdate gpus --all` to see all adapters, including virtual ones.
-- **"Could not match ... to NVIDIA's driver lookup catalog"**: NVIDIA may have changed its lookup page or the GPU may be very new. Check `gpupdate check --json` for the error message and update the tool.
+- **"No supported GPU found"**: automatic updates are available for NVIDIA, AMD, and Intel adapters. Run `gpupdate gpus --all` to see all adapters, including virtual ones.
+- **"Could not match ... to ... driver catalog"**: the vendor may have changed its download page or the GPU may be very new. Check `gpupdate check --json` for the error message and update the tool.
 - **UAC prompt is declined or fails**: installation is cancelled and an error is printed. Run `gpupdate install` from an elevated terminal if needed.
 - **Downloaded installer already exists**: pass `--force` to `download`/`install` or press `D` in the TUI to download it again.
 - **TUI cannot start**: `gpupdate ui` needs stdout and stdin to be a terminal. Use `gpupdate check` in scripts or non-interactive environments.
-- **Linux distro not supported for install**: automatic package installation supports Arch-based and Debian/Ubuntu-based families. Other distributions still support `gpus` and `check` reporting; install NVIDIA drivers using the vendor or distribution guide.
+- **Linux distro not supported for install**: automatic package installation supports Arch-based and Debian/Ubuntu-based families. Other distributions still support `gpus` and `check` reporting; install GPU drivers using the vendor or distribution guide.
 - **Linux apt has no candidate**: enable the `non-free` (Debian) or `restricted`/multiverse (Ubuntu) repositories as appropriate, then run `sudo apt-get update` and retry.
 - **Linux pacman package database is stale**: run `sudo pacman -Syu` to refresh mirrors and package databases, then retry `gpupdate check`.
 - **No physical GPUs in WSL or a VM**: virtual adapters are hidden by default. Use `gpupdate gpus --all` to see them; driver installation inside a VM or WSL is managed by the host.
