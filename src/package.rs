@@ -528,6 +528,7 @@ fn choose_apt_driver_packages_for_vendor(
     }
 }
 
+#[cfg(test)]
 pub fn choose_apt_driver_packages(
     installed: &[(String, String)],
     available: &[String],
