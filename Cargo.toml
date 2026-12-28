@@ -1,8 +1,8 @@
 [package]
 name = "gpupdate"
-version = "0.2.1"
+version = "0.3.2"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.93.0"
 description = "Check for, download, and install GPU driver updates"
 repository = "https://github.com/daglaroglou/gpupdate"
 
