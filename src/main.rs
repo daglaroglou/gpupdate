@@ -10,6 +10,7 @@ mod linux;
 mod models;
 mod nvidia;
 mod package;
+mod self_update;
 mod sysutil;
 mod tui;
 mod updater;
@@ -67,6 +68,10 @@ struct Cli {
     /// Disable colored output
     #[arg(long, global = true)]
     no_color: bool,
+
+    /// Skip checking GitHub Releases for a newer gpupdate version
+    #[arg(long, global = true)]
+    no_self_update: bool,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -255,6 +260,27 @@ fn keep_console_open() {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let palette = Palette::new(color_enabled(cli.no_color));
+    let no_self_update = cli.no_self_update;
+
+    if !no_self_update
+        && std::env::var_os(self_update::DISABLE_SELF_UPDATE_ENV).is_none()
+        && std::env::var_os(self_update::SELF_UPDATED_ENV).is_none()
+    {
+        match self_update::ensure_updated(palette) {
+            Ok(Some(code)) => {
+                #[cfg(windows)]
+                keep_console_open();
+                return code;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!(
+                    "{} Self-update failed: {err}. Continuing with current version.",
+                    palette.yellow("warning:")
+                );
+            }
+        }
+    }
 
     let code = match dispatch(cli, palette) {
         Ok(code) => code,

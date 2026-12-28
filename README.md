@@ -22,6 +22,7 @@ On Windows, `gpupdate` detects display adapters, looks up the latest NVIDIA, AMD
 - **Package installation (Linux)**: installs the selected NVIDIA, AMD, or Intel driver packages with `pacman -S --needed --noconfirm` or `apt-get update` followed by `apt-get install -y`, using `sudo`, `doas`, or direct execution when already root.
 - **Interactive TUI** (`gpupdate ui`): GPU list, driver/package details, release notes, download progress on Windows, and install confirmation. On Linux it restores the terminal before running the package manager and re-enters the UI afterwards.
 - **Machine-readable output**: `--json` for `check` and `gpus`, including the selected Linux package details.
+- **Self-update on startup**: before running a command (except `--help`/`--version`), `gpupdate` checks the latest GitHub Release for x86_64 Windows or Linux, verifies the downloaded binary against `SHA256SUMS.txt`, replaces itself, and re-runs the updated version with the same arguments. Startup failures are non-fatal; use `--no-self-update` or `GPUPDATE_NO_SELF_UPDATE=1` to skip the check.
 - **Other vendors**: Unknown GPUs are detected and reported with their installed driver/kernel version and a link to the vendor's driver page. Virtual display adapters are hidden by default and can be shown with `--all`.
 
 ## Requirements
@@ -125,6 +126,7 @@ src/
   version.rs   Version parsing and comparison for all vendors
   models.rs    NVIDIA API response models and HTML/decoding helpers
   error.rs     Error types
+  self_update.rs  Startup self-update check, download, verification, and re-exec
   sysutil.rs   Platform helpers and byte formatting
 .github/
   dependabot.yml
@@ -150,9 +152,10 @@ Commands:
   ui        Launch the interactive terminal UI
 
 Options:
-  --no-color    Disable colored output
-  -h, --help    Print help
-  -V, --version Print version
+  --no-color        Disable colored output
+  --no-self-update  Skip checking GitHub Releases for a newer gpupdate version
+  -h, --help        Print help
+  -V, --version     Print version
 ```
 
 Colored output is also disabled automatically when output is redirected, when `NO_COLOR` is set, or when `TERM=dumb`.
