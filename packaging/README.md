@@ -7,10 +7,10 @@ distribute the prebuilt `gpupdate` binaries from GitHub Releases:
 - `scoop/` - Scoop manifest (Windows x64 and arm64)
 - `aur/PKGBUILD` - Arch User Repository `gpupdate-bin` package (x86_64 and aarch64)
 
-The manifests are checked in for the current `Cargo.toml` version with
-all-zero SHA-256 placeholders. Before opening a winget, Scoop, or AUR
-submission (or updating an existing package), download the release assets for
-the tag and fill in the real hashes.
+The manifests are checked in with the version, download URLs, and SHA-256
+hashes of the current published release. After publishing a new GitHub
+Release, download its assets and refresh the manifests as described below
+before updating a winget, Scoop, or AUR package.
 
 ## Refreshing manifests for a release
 
@@ -30,7 +30,8 @@ The directory must contain:
 - `gpupdate-linux-x86_64`
 - `gpupdate-linux-aarch64`
 
-After running the script, review the diff and run the validators below.
+The script preserves the `$version` placeholders used by Scoop's
+`autoupdate`. After running it, review the diff and run the validators below.
 
 ## winget
 

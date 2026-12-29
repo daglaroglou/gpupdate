@@ -92,13 +92,13 @@ The repository contains release packaging templates in [`packaging/`](packaging/
 - `packaging/scoop/gpupdate.json` — Scoop manifest for Windows x64 and arm64.
 - `packaging/aur/PKGBUILD` — Arch User Repository `gpupdate-bin` package for x86_64 and aarch64.
 
-The manifests are checked in for the current `Cargo.toml` version with all-zero SHA-256 placeholders. After a GitHub Release is published, download the four release binaries into a directory and run:
+The manifests are kept in sync with the published release version, download URLs, and SHA-256 hashes. After publishing a new GitHub Release, download the four release binaries into a directory and run:
 
 ```bash
 python3 packaging/update_manifests.py --version 0.4.0 --assets-dir ./release-assets
 ```
 
-This fills in the version, download URLs, and real SHA-256 hashes. See [`packaging/README.md`](packaging/README.md) for validation and upstream submission instructions. The project does not currently include a license file, so the manifests use `Unknown`/`custom`; update those fields if a license is added. Publishing to winget, Scoop buckets, or the AUR is an external maintainer step and is not automated by CI.
+This updates the version, download URLs, and SHA-256 hashes. See [`packaging/README.md`](packaging/README.md) for validation and upstream submission instructions. The project does not currently include a license file, so the manifests use `Unknown`/`custom`; update those fields if a license is added. Publishing to winget, Scoop buckets, or the AUR is an external maintainer step and is not automated by CI.
 
 ## CI, releases, and Dependabot
 

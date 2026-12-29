@@ -6,11 +6,11 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/daglaroglou/gpupdate/releases/download/v0.4.0/gpupdate-windows-x86_64.exe#/gpupdate.exe",
-      "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+      "hash": "99e418ae0f854d8b13c62d497ad4b5b8ccc72524020f64fc925bef6a8342a69c"
     },
     "arm64": {
       "url": "https://github.com/daglaroglou/gpupdate/releases/download/v0.4.0/gpupdate-windows-aarch64.exe#/gpupdate.exe",
-      "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+      "hash": "7a1a13c640eeda2fa626b5935df208b550c0ff31410c65d32c2d60218472fc8a"
     }
   },
   "bin": "gpupdate.exe",

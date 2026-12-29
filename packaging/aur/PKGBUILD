@@ -13,8 +13,8 @@ conflicts=("$_pkgname")
 options=('!strip')
 source_x86_64=("gpupdate-linux-x86_64::${url}/releases/download/v${pkgver}/gpupdate-linux-x86_64")
 source_aarch64=("gpupdate-linux-aarch64::${url}/releases/download/v${pkgver}/gpupdate-linux-aarch64")
-sha256sums_x86_64=('0000000000000000000000000000000000000000000000000000000000000000')
-sha256sums_aarch64=('0000000000000000000000000000000000000000000000000000000000000000')
+sha256sums_x86_64=('359a15d7bb59193cf668552f6451af16d74ecfdf4fcd557fb0b54e31ee0ad104')
+sha256sums_aarch64=('2af5c9072f18f08286bfe071cef6b4cf1b82a00cccdf581c09d6410920d40ec0')
 
 package() {
   install -Dm755 "${srcdir}/gpupdate-linux-${CARCH}" "${pkgdir}/usr/bin/gpupdate"

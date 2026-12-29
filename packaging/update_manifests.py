@@ -36,7 +36,7 @@ def update_winget(root: Path, version: str, hashes: dict[str, str]) -> None:
     version_file = directory / "Daglaroglou.gpupdate.yaml"
     text = version_file.read_text(encoding="utf-8")
     text = re.sub(r"(?m)^PackageVersion: .*$", f"PackageVersion: {version}", text)
-    version_file.write_text(text, encoding="utf-8")
+    version_file.write_text(text, encoding="utf-8", newline="\n")
 
     installer_file = directory / "Daglaroglou.gpupdate.installer.yaml"
     text = installer_file.read_text(encoding="utf-8")
@@ -48,7 +48,7 @@ def update_winget(root: Path, version: str, hashes: dict[str, str]) -> None:
     )
     hashes_iter = iter([hashes["windows_x64"], hashes["windows_arm64"]])
     text = re.sub(HEX64, lambda _: next(hashes_iter), text)
-    installer_file.write_text(text, encoding="utf-8")
+    installer_file.write_text(text, encoding="utf-8", newline="\n")
 
     locale_file = directory / "Daglaroglou.gpupdate.locale.en-US.yaml"
     text = locale_file.read_text(encoding="utf-8")
@@ -58,7 +58,7 @@ def update_winget(root: Path, version: str, hashes: dict[str, str]) -> None:
         f"/releases/tag/v{version}",
         text,
     )
-    locale_file.write_text(text, encoding="utf-8")
+    locale_file.write_text(text, encoding="utf-8", newline="\n")
 
 
 def update_scoop(root: Path, version: str, hashes: dict[str, str]) -> None:
@@ -73,13 +73,15 @@ def update_scoop(root: Path, version: str, hashes: dict[str, str]) -> None:
             f"/releases/download/v{version}/",
             manifest["architecture"][arch]["url"],
         )
-    for arch in ("64bit", "arm64"):
+        # Keep the `$version` placeholder so Scoop can autoupdate future releases.
         manifest["autoupdate"]["architecture"][arch]["url"] = re.sub(
             r"/releases/download/v[^/]+/",
-            f"/releases/download/v{version}/",
+            "/releases/download/v$version/",
             manifest["autoupdate"]["architecture"][arch]["url"],
         )
-    path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
 
 
 def update_aur(root: Path, version: str, hashes: dict[str, str]) -> None:
@@ -96,7 +98,7 @@ def update_aur(root: Path, version: str, hashes: dict[str, str]) -> None:
         f"sha256sums_aarch64=('{hashes['linux_arm64']}')",
         text,
     )
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline="\n")
 
 
 def main() -> None:
