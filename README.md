@@ -92,6 +92,13 @@ The repository contains release packaging templates in [`packaging/`](packaging/
 - `packaging/scoop/gpupdate.json` — Scoop manifest for Windows x64 and arm64.
 - `packaging/aur/PKGBUILD` and `.SRCINFO` — Arch User Repository `gpupdate-bin` package for x86_64 and aarch64.
 
+A Scoop bucket is published at [`daglaroglou/scoop-bucket`](https://github.com/daglaroglou/scoop-bucket):
+
+```powershell
+scoop bucket add gpupdate https://github.com/daglaroglou/scoop-bucket
+scoop install gpupdate
+```
+
 The manifests are kept in sync with the published release version, download URLs, and SHA-256 hashes. After publishing a new GitHub Release, download the four release binaries into a directory and run:
 
 ```bash

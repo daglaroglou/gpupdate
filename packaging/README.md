@@ -53,10 +53,20 @@ The manifest can be installed directly from a local path for testing:
 scoop install .\packaging\scoop\gpupdate.json
 ```
 
-For distribution, add the manifest to a Scoop bucket (for example the main
-`extras` bucket or a project bucket) and let `checkver`/`autoupdate` track new
-GitHub releases. Update the `version`, URLs, and hashes for the current
-release, or rely on `autoupdate` once published.
+The project bucket is published at
+`https://github.com/daglaroglou/scoop-bucket`. Users install with:
+
+```powershell
+scoop bucket add gpupdate https://github.com/daglaroglou/scoop-bucket
+scoop install gpupdate
+```
+
+The bucket contains `bucket/gpupdate.json` (a copy of
+`packaging/scoop/gpupdate.json`). After refreshing the manifest for a new
+release, copy it into the bucket repository. The manifest also provides
+`checkver`/`autoupdate` metadata for automated updates. The upstream
+`ScoopInstaller/Extras` bucket requires 100+ stars or 50+ forks, so it is not
+an option for this repository yet.
 
 ## AUR
 
