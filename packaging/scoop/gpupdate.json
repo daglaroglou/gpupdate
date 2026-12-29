@@ -13,7 +13,13 @@
       "hash": "7a1a13c640eeda2fa626b5935df208b550c0ff31410c65d32c2d60218472fc8a"
     }
   },
-  "bin": "gpupdate.exe",
+  "bin": [
+    "gpupdate.exe",
+    [
+      "gpupdate.exe",
+      "gpupdate-driver"
+    ]
+  ],
   "checkver": {
     "github": "https://github.com/daglaroglou/gpupdate"
   },

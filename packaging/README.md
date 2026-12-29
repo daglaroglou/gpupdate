@@ -61,6 +61,10 @@ scoop bucket add gpupdate https://github.com/daglaroglou/scoop-bucket
 scoop install gpupdate
 ```
 
+On Windows, the built-in Group Policy `gpupdate` command shadows the package on
+`PATH`, so the manifest exposes a `gpupdate-driver` alias (the winget manifest
+does the same).
+
 The bucket contains `bucket/gpupdate.json` (a copy of
 `packaging/scoop/gpupdate.json`). After refreshing the manifest for a new
 release, copy it into the bucket repository. The manifest also provides

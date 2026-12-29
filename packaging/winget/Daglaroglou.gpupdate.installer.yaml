@@ -3,7 +3,7 @@ PackageIdentifier: Daglaroglou.gpupdate
 PackageVersion: 0.4.0
 InstallerType: portable
 Commands:
-  - gpupdate
+  - gpupdate-driver
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/daglaroglou/gpupdate/releases/download/v0.4.0/gpupdate-windows-x86_64.exe
