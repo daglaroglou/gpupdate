@@ -85,6 +85,5 @@ Linux binary for x86_64 or aarch64. Before pushing to the AUR:
 3. Test the build with `makepkg -f` on each architecture, then commit both
    `PKGBUILD` and `.SRCINFO` to the AUR git repository.
 
-The project does not currently include a license file, so the package
-manifests use `Unknown`/`custom`. Update the `license` fields if a license is
-added to the repository.
+The project is released under the MIT License, so the package manifests use
+`MIT`. Update the `license` fields if the license changes.

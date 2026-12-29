@@ -105,7 +105,7 @@ The manifests are kept in sync with the published release version, download URLs
 python3 packaging/update_manifests.py --version 0.4.0 --assets-dir ./release-assets
 ```
 
-This updates the version, download URLs, and SHA-256 hashes. See [`packaging/README.md`](packaging/README.md) for validation and upstream submission instructions. The project does not currently include a license file, so the manifests use `Unknown`/`custom`; update those fields if a license is added. Publishing to winget, Scoop buckets, or the AUR is an external maintainer step and is not automated by CI.
+This updates the version, download URLs, and SHA-256 hashes. See [`packaging/README.md`](packaging/README.md) for validation and upstream submission instructions. Publishing to winget, Scoop buckets, or the AUR is an external maintainer step and is not automated by CI.
 
 ## CI, releases, and Dependabot
 
@@ -509,4 +509,7 @@ A confirmation dialog is shown before installing (`y`/`Enter` proceeds; `n`/`Esc
 - **No physical GPUs in WSL or a VM**: virtual adapters are hidden by default. Use `gpupdate gpus --all` to see them; driver installation inside a VM or WSL is managed by the host.
 - **Linux install permission error**: run as root or install `sudo`/`doas`; `gpupdate install --dry-run` shows the exact package manager commands without running them.
 - **ARM64 binary**: download the matching `gpupdate-linux-aarch64` or `gpupdate-windows-aarch64.exe` asset; self-update selects the correct asset automatically.
-- **Packaging manifest hashes are all zeros**: the manifests are templates. Publish the signed GitHub Release first, then run `packaging/update_manifests.py` with `--assets-dir` to fill in real hashes before submitting to winget/Scoop/AUR.
+
+## License
+
+`gpupdate` is released under the [MIT License](LICENSE).

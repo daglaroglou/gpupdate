@@ -2,7 +2,7 @@
   "version": "0.4.0",
   "description": "Check for, download, and install GPU driver updates",
   "homepage": "https://github.com/daglaroglou/gpupdate",
-  "license": "Unknown",
+  "license": "MIT",
   "architecture": {
     "64bit": {
       "url": "https://github.com/daglaroglou/gpupdate/releases/download/v0.4.0/gpupdate-windows-x86_64.exe#/gpupdate.exe",

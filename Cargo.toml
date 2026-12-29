@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 description = "Check for, download, and install GPU driver updates"
 repository = "https://github.com/daglaroglou/gpupdate"
+license = "MIT"
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }

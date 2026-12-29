@@ -8,7 +8,8 @@ PublisherSupportUrl: https://github.com/daglaroglou/gpupdate/issues
 Author: daglaroglou
 PackageName: gpupdate
 PackageUrl: https://github.com/daglaroglou/gpupdate
-License: Unknown
+License: MIT
+LicenseUrl: https://github.com/daglaroglou/gpupdate/blob/main/LICENSE
 ShortDescription: Check for, download, and install GPU driver updates
 Description: >-
   gpupdate is a Windows and Linux GPU driver updater. It detects NVIDIA, AMD,

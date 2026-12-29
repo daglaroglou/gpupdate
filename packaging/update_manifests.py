@@ -109,7 +109,7 @@ def update_aur(root: Path, version: str, hashes: dict[str, str]) -> None:
 \turl = https://github.com/daglaroglou/gpupdate
 \tarch = x86_64
 \tarch = aarch64
-\tlicense = custom
+\tlicense = MIT
 \tdepends = glibc
 \tdepends = gcc-libs
 \tprovides = gpupdate
