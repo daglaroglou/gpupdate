@@ -100,6 +100,30 @@ def update_aur(root: Path, version: str, hashes: dict[str, str]) -> None:
     )
     path.write_text(text, encoding="utf-8", newline="\n")
 
+    # Keep in sync with metadata in PKGBUILD. Update this template when other
+    # PKGBUILD fields change, or regenerate with `makepkg --printsrcinfo`.
+    srcinfo = f"""pkgbase = gpupdate-bin
+\tpkgdesc = Check for, download, and install GPU driver updates
+\tpkgver = {version}
+\tpkgrel = 1
+\turl = https://github.com/daglaroglou/gpupdate
+\tarch = x86_64
+\tarch = aarch64
+\tlicense = custom
+\tdepends = glibc
+\tdepends = gcc-libs
+\tprovides = gpupdate
+\tconflicts = gpupdate
+\toptions = !strip
+\tsource_x86_64 = gpupdate-linux-x86_64::https://github.com/daglaroglou/gpupdate/releases/download/v{version}/gpupdate-linux-x86_64
+\tsha256sums_x86_64 = {hashes['linux_x64']}
+\tsource_aarch64 = gpupdate-linux-aarch64::https://github.com/daglaroglou/gpupdate/releases/download/v{version}/gpupdate-linux-aarch64
+\tsha256sums_aarch64 = {hashes['linux_arm64']}
+
+pkgname = gpupdate-bin
+"""
+    path.with_name(".SRCINFO").write_text(srcinfo, encoding="utf-8", newline="\n")
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)

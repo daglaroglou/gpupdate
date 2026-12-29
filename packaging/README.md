@@ -63,9 +63,9 @@ release, or rely on `autoupdate` once published.
 `packaging/aur/PKGBUILD` builds `gpupdate-bin`, which installs the prebuilt
 Linux binary for x86_64 or aarch64. Before pushing to the AUR:
 
-1. Fill in the real `sha256sums_x86_64` and `sha256sums_aarch64` values (the
-   update script does this).
-2. Generate `.SRCINFO` in `packaging/aur/`:
+1. Refresh the version and SHA-256 values in both `PKGBUILD` and `.SRCINFO`
+   (the update script updates both files).
+2. If you change other `PKGBUILD` metadata, regenerate `.SRCINFO`:
 
    ```bash
    cd packaging/aur
