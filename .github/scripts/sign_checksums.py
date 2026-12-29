@@ -2,7 +2,7 @@
 """Sign gpupdate's SHA256SUMS.txt with the Ed25519 release key.
 
 Reads the base64-encoded 32-byte Ed25519 private seed from the
-GUPDATE_SIGNING_KEY environment variable, signs the exact bytes of the
+GPUPDATE_SIGNING_KEY environment variable, signs the exact bytes of the
 checksum file, and writes the base64-encoded signature to the output path.
 The resulting file is published as SHA256SUMS.txt.sig and verified by
 gpupdate's self-updater.
@@ -42,19 +42,19 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    key_text = os.environ.get("GUPDATE_SIGNING_KEY", "").strip()
+    key_text = os.environ.get("GPUPDATE_SIGNING_KEY", "").strip()
     if not key_text:
         fail(
-            "GUPDATE_SIGNING_KEY is not set. Configure the release signing "
+            "GPUPDATE_SIGNING_KEY is not set. Configure the release signing "
             "secret in the repository settings."
         )
     try:
         seed = base64.b64decode(key_text, validate=True)
     except (binascii.Error, ValueError) as err:
-        fail(f"GUPDATE_SIGNING_KEY is not valid base64: {err}")
+        fail(f"GPUPDATE_SIGNING_KEY is not valid base64: {err}")
     if len(seed) != 32:
         fail(
-            "GUPDATE_SIGNING_KEY must decode to a 32-byte Ed25519 seed "
+            "GPUPDATE_SIGNING_KEY must decode to a 32-byte Ed25519 seed "
             f"(got {len(seed)} bytes)."
         )
 
@@ -68,7 +68,7 @@ def main() -> None:
     public_key_base64 = base64.b64encode(bytes(signing_key.verify_key)).decode("ascii")
     if public_key_base64 != EXPECTED_PUBLIC_KEY_BASE64:
         fail(
-            "GUPDATE_SIGNING_KEY does not match the release public key embedded "
+            "GPUPDATE_SIGNING_KEY does not match the release public key embedded "
             f"in gpupdate (expected {EXPECTED_PUBLIC_KEY_BASE64}, got "
             f"{public_key_base64}). Update src/self_update.rs and "
             "EXPECTED_PUBLIC_KEY_BASE64 together when rotating the key."

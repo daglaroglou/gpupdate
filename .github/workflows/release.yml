@@ -128,7 +128,7 @@ jobs:
 
       - name: Sign checksums
         env:
-          GPUPDATE_SIGNING_KEY: ${{ secrets.GUPDATE_SIGNING_KEY }}
+          GPUPDATE_SIGNING_KEY: ${{ secrets.GPUPDATE_SIGNING_KEY }}
         run: |
           set -euo pipefail
           python3 .github/scripts/sign_checksums.py \

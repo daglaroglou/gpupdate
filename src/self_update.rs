@@ -22,7 +22,7 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Ed25519 public key (base64) used to verify `SHA256SUMS.txt.sig` from
 /// GitHub releases. The matching private key is stored only as the
-/// `GUPDATE_SIGNING_KEY` repository secret for the release workflow.
+/// `GPUPDATE_SIGNING_KEY` repository secret for the release workflow.
 pub const RELEASE_PUBLIC_KEY_BASE64: &str = "d7cKK/VNAIydB7Szmj4VyHO5B/KfeOjZdG1Z2QezJUU=";
 
 /// Environment variable set on the re-launched process so a freshly updated

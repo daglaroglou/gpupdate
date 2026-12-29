@@ -75,7 +75,7 @@ executables described below.
 - **Manual dispatch** with a tag input, available from the Actions tab.
 
 The workflow has `contents: write` permission so the publish job can create the
-GitHub Release, and reads one repository secret, **`GUPDATE_SIGNING_KEY`**, to
+GitHub Release, and reads one repository secret, **`GPUPDATE_SIGNING_KEY`**, to
 sign the checksum file. It uses the automatically provided `GITHUB_TOKEN` for
 the release itself.
 
@@ -84,7 +84,7 @@ the release itself.
 Configure **Settings -> Secrets and variables -> Actions -> New repository
 secret**:
 
-- **Name:** `GUPDATE_SIGNING_KEY`
+- **Name:** `GPUPDATE_SIGNING_KEY`
 - **Value:** base64-encoded 32-byte Ed25519 private seed (no whitespace or
   surrounding quotes).
 
@@ -99,7 +99,7 @@ The current development keypair was generated for this change:
 - Public key (embedded in `src/self_update.rs`):
   `d7cKK/VNAIydB7Szmj4VyHO5B/KfeOjZdG1Z2QezJUU=`
 - Private seed: stored outside the repository in the maintainer's temporary
-  key file; **never commit it**. Install it as the `GUPDATE_SIGNING_KEY` secret
+  key file; **never commit it**. Install it as the `GPUPDATE_SIGNING_KEY` secret
   or replace it with a key you control.
 
 To rotate or replace the keypair, generate a new Ed25519 keypair with PyNaCl:
@@ -117,7 +117,7 @@ Then:
 
 1. Update `RELEASE_PUBLIC_KEY_BASE64` in `src/self_update.rs`.
 2. Update `EXPECTED_PUBLIC_KEY_BASE64` in `.github/scripts/sign_checksums.py`.
-3. Set the new seed as `GUPDATE_SIGNING_KEY`.
+3. Set the new seed as `GPUPDATE_SIGNING_KEY`.
 4. Commit and ship a release built from the updated source. Previously
    released binaries only trust the public key they were built with.
 
@@ -203,7 +203,7 @@ git push origin v0.3.2
 Alternatively, run the **Release** workflow manually from the GitHub Actions
 tab and provide a tag such as `v0.3.2`. If the tag does not exist yet, the
 release action creates it from the workflow ref. Make sure the
-`GUPDATE_SIGNING_KEY` secret is configured first; without it the publish job
+`GPUPDATE_SIGNING_KEY` secret is configured first; without it the publish job
 fails before creating the release.
 
 After the release finishes, verify the downloaded assets.
@@ -342,7 +342,7 @@ python3 .github/scripts/sign_checksums.py \
 
 - **MSRV failures** - the minimum supported Rust version is defined by `rust-version` in `Cargo.toml` and tested with `1.88.0` in CI. If a dependency update raises its MSRV, update `Cargo.toml`, the test matrix in `ci.yml`, and the requirement listed in the top-level `README.md`.
 - **ARM64 runner failures** - ARM64 jobs use `ubuntu-24.04-arm` and `windows-11-arm`. If a repository plan cannot use these runners, replace those matrix entries with cross-compilation or a self-hosted ARM64 runner; do not silently drop the aarch64 release assets because the self-updater expects all four target names.
-- **Release signing fails** - check that `GUPDATE_SIGNING_KEY` is configured on the repository (not only an environment), is the base64 of the 32-byte seed, and matches `RELEASE_PUBLIC_KEY_BASE64` in `src/self_update.rs` and `EXPECTED_PUBLIC_KEY_BASE64` in `.github/scripts/sign_checksums.py`. The publish job installs `pynacl==1.6.2`; if that step fails, check the runner's Python/pip setup.
+- **Release signing fails** - check that `GPUPDATE_SIGNING_KEY` is configured on the repository (not only an environment), is the base64 of the 32-byte seed, and matches `RELEASE_PUBLIC_KEY_BASE64` in `src/self_update.rs` and `EXPECTED_PUBLIC_KEY_BASE64` in `.github/scripts/sign_checksums.py`. The publish job installs `pynacl==1.6.2`; if that step fails, check the runner's Python/pip setup.
 - **Self-update rejects a release** - confirm the release includes both `SHA256SUMS.txt` and `SHA256SUMS.txt.sig`, the `.sig` file is base64 text (not raw bytes), and the checksums cover the exact asset filename for the current platform and architecture.
 - **Linux build failures** - the Linux target builds with `rustls` and `aws-lc-rs`; GitHub's `ubuntu-latest` and `ubuntu-24.04-arm` images include the C compiler and CMake required by `aws-lc-sys`.
 - **Windows path differences** - PowerShell packaging steps use Windows paths, and the CI packaging step uses `Compress-Archive`; do not switch those steps to `bash` on Windows runners.
