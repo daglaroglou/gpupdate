@@ -53,11 +53,7 @@ struct RawCatalogEntry {
 /// Download NVIDIA's product catalog page and parse the product -> lookup id
 /// mapping that powers the manual driver lookup.
 pub fn fetch_catalog(client: &reqwest::blocking::Client) -> AppResult<Vec<NvidiaCatalogEntry>> {
-    let response = client
-        .get(NVIDIA_DRIVERS_PAGE_URL)
-        .send()?
-        .error_for_status()?;
-    let html = response.text()?;
+    let html = crate::cache::get_text(client, NVIDIA_DRIVERS_PAGE_URL)?;
     parse_catalog(&html)
 }
 
@@ -152,8 +148,7 @@ fn fetch_feature_info(client: &reqwest::blocking::Client, device_id: &str) -> Op
         "{NVIDIA_AJAX_URL}?func=FeatureLookup&deviceID={}&nc=b&lang=1033",
         url_encode(device_id)
     );
-    let response = client.get(url).send().ok()?.error_for_status().ok()?;
-    let parsed: FeatureLookupResponse = response.json().ok()?;
+    let parsed: FeatureLookupResponse = crate::cache::get_json(client, &url).ok()?;
     if parsed.success != "1" || parsed.productfamily.is_empty() {
         return None;
     }
@@ -265,7 +260,7 @@ pub fn lookup_latest_driver(
         url_encode(os_id)
     );
 
-    let parsed: NvidiaDriverResponse = client.get(url).send()?.error_for_status()?.json()?;
+    let parsed: NvidiaDriverResponse = crate::cache::get_json(client, &url)?;
     let first = parsed
         .ids
         .first()

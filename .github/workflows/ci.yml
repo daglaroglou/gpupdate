@@ -71,16 +71,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - windows-latest
-        rust:
-          - stable
         include:
+          - os: ubuntu-latest
+            rust: stable
           - os: ubuntu-latest
             rust: "1.88.0"
           - os: windows-latest
+            rust: stable
+          - os: windows-latest
             rust: "1.88.0"
+          - os: ubuntu-24.04-arm
+            rust: stable
+          - os: windows-11-arm
+            rust: stable
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -155,29 +158,49 @@ jobs:
           retention-days: 14
 
   build:
-    name: Build (${{ matrix.os }})
+    name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - windows-latest
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: gpupdate-linux-x86_64
+            archive: gpupdate-linux-x86_64.tar.gz
+            checksums: SHA256SUMS-linux-x86_64.txt
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: gpupdate-linux-aarch64
+            archive: gpupdate-linux-aarch64.tar.gz
+            checksums: SHA256SUMS-linux-aarch64.txt
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: gpupdate-windows-x86_64
+            archive: gpupdate-windows-x86_64.zip
+            checksums: SHA256SUMS-windows-x86_64.txt
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            artifact: gpupdate-windows-aarch64
+            archive: gpupdate-windows-aarch64.zip
+            checksums: SHA256SUMS-windows-aarch64.txt
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: build-${{ matrix.os }}
+          shared-key: build-${{ matrix.target }}
           cache-on-failure: true
 
       - name: Build release binary
-        run: cargo build --locked --release --all-features
+        run: cargo build --locked --release --all-features --target ${{ matrix.target }}
 
       - name: Package binary (Linux)
         if: runner.os == 'Linux'
@@ -185,39 +208,27 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp target/release/gpupdate dist/gpupdate
+          cp "target/${{ matrix.target }}/release/gpupdate" dist/gpupdate
           strip dist/gpupdate || true
-          tar -C dist -czf dist/gpupdate-linux-x86_64.tar.gz gpupdate
-          (cd dist && sha256sum gpupdate-linux-x86_64.tar.gz > SHA256SUMS-linux.txt)
+          tar -C dist -czf "dist/${{ matrix.archive }}" gpupdate
+          (cd dist && sha256sum "${{ matrix.archive }}" > "${{ matrix.checksums }}")
 
       - name: Package binary (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/release/gpupdate.exe dist/gpupdate.exe
-          Compress-Archive -Path dist/gpupdate.exe -DestinationPath dist/gpupdate-windows-x86_64.zip
-          $hash = (Get-FileHash dist/gpupdate-windows-x86_64.zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  gpupdate-windows-x86_64.zip" | Set-Content -Encoding ascii dist/SHA256SUMS-windows.txt
+          Copy-Item "target/${{ matrix.target }}/release/gpupdate.exe" dist/gpupdate.exe
+          Compress-Archive -Path dist/gpupdate.exe -DestinationPath "dist/${{ matrix.archive }}"
+          $hash = (Get-FileHash "dist/${{ matrix.archive }}" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ${{ matrix.archive }}" | Set-Content -Encoding ascii "dist/${{ matrix.checksums }}"
 
-      - name: Upload Linux artifact
-        if: runner.os == 'Linux'
+      - name: Upload build artifact
         uses: actions/upload-artifact@v7
         with:
-          name: gpupdate-linux-x86_64
+          name: ${{ matrix.artifact }}
           path: |
-            dist/gpupdate-linux-x86_64.tar.gz
-            dist/SHA256SUMS-linux.txt
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload Windows artifact
-        if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v7
-        with:
-          name: gpupdate-windows-x86_64
-          path: |
-            dist/gpupdate-windows-x86_64.zip
-            dist/SHA256SUMS-windows.txt
+            dist/${{ matrix.archive }}
+            dist/${{ matrix.checksums }}
           if-no-files-found: error
           retention-days: 14

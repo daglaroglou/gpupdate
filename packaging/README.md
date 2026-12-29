@@ -1,0 +1,79 @@
+# Packaging manifests
+
+This directory contains release packaging templates for package managers that
+distribute the prebuilt `gpupdate` binaries from GitHub Releases:
+
+- `winget/` - Windows Package Manager (`winget`) portable installer manifests
+- `scoop/` - Scoop manifest (Windows x64 and arm64)
+- `aur/PKGBUILD` - Arch User Repository `gpupdate-bin` package (x86_64 and aarch64)
+
+The manifests are checked in for the current `Cargo.toml` version with
+all-zero SHA-256 placeholders. Before opening a winget, Scoop, or AUR
+submission (or updating an existing package), download the release assets for
+the tag and fill in the real hashes.
+
+## Refreshing manifests for a release
+
+The helper script updates the version, download URLs, and SHA-256 hashes in
+all three package definitions from a directory containing the release assets:
+
+```bash
+python3 packaging/update_manifests.py \
+  --version 0.4.0 \
+  --assets-dir ./release-assets
+```
+
+The directory must contain:
+
+- `gpupdate-windows-x86_64.exe`
+- `gpupdate-windows-aarch64.exe`
+- `gpupdate-linux-x86_64`
+- `gpupdate-linux-aarch64`
+
+After running the script, review the diff and run the validators below.
+
+## winget
+
+```powershell
+winget validate --manifest packaging\winget
+winget install --manifest packaging\winget
+```
+
+For upstream submission, copy the three manifest files into
+`manifests/d/Daglaroglou/gpupdate/<version>/` in a fork of
+`microsoft/winget-pkgs` and open a pull request. Update the `PackageVersion`,
+URLs, hashes, and `ReleaseNotesUrl` for each release.
+
+## Scoop
+
+The manifest can be installed directly from a local path for testing:
+
+```powershell
+scoop install .\packaging\scoop\gpupdate.json
+```
+
+For distribution, add the manifest to a Scoop bucket (for example the main
+`extras` bucket or a project bucket) and let `checkver`/`autoupdate` track new
+GitHub releases. Update the `version`, URLs, and hashes for the current
+release, or rely on `autoupdate` once published.
+
+## AUR
+
+`packaging/aur/PKGBUILD` builds `gpupdate-bin`, which installs the prebuilt
+Linux binary for x86_64 or aarch64. Before pushing to the AUR:
+
+1. Fill in the real `sha256sums_x86_64` and `sha256sums_aarch64` values (the
+   update script does this).
+2. Generate `.SRCINFO` in `packaging/aur/`:
+
+   ```bash
+   cd packaging/aur
+   makepkg --printsrcinfo > .SRCINFO
+   ```
+
+3. Test the build with `makepkg -f` on each architecture, then commit both
+   `PKGBUILD` and `.SRCINFO` to the AUR git repository.
+
+The project does not currently include a license file, so the package
+manifests use `Unknown`/`custom`. Update the `license` fields if a license is
+added to the repository.

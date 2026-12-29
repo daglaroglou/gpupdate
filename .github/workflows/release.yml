@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (for example v0.1.0)"
+        description: "Release tag (for example v0.3.2)"
         required: true
         type: string
 
@@ -33,9 +33,15 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact: gpupdate-linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: gpupdate-linux-aarch64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: gpupdate-windows-x86_64
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            artifact: gpupdate-windows-aarch64
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -96,6 +102,9 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
       - name: Download build artifacts
         uses: actions/download-artifact@v8
         with:
@@ -107,8 +116,25 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum * > SHA256SUMS.txt
+          sha256sum \
+            gpupdate-linux-aarch64 \
+            gpupdate-linux-x86_64 \
+            gpupdate-windows-aarch64.exe \
+            gpupdate-windows-x86_64.exe > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Install signing dependency
+        run: python3 -m pip install --disable-pip-version-check --no-input pynacl==1.6.2
+
+      - name: Sign checksums
+        env:
+          GPUPDATE_SIGNING_KEY: ${{ secrets.GUPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/sign_checksums.py \
+            --checksum-file dist/SHA256SUMS.txt \
+            --signature-file dist/SHA256SUMS.txt.sig
+          test -s dist/SHA256SUMS.txt.sig
 
       - name: Resolve release tag
         id: release
@@ -143,5 +169,8 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             dist/gpupdate-linux-x86_64
+            dist/gpupdate-linux-aarch64
             dist/gpupdate-windows-x86_64.exe
+            dist/gpupdate-windows-aarch64.exe
             dist/SHA256SUMS.txt
+            dist/SHA256SUMS.txt.sig

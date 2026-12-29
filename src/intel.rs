@@ -65,7 +65,7 @@ pub fn lookup_latest_driver(
             ))
         })?;
     let page_url = family.page_url();
-    let html = client.get(&page_url).send()?.error_for_status()?.text()?;
+    let html = crate::cache::get_text(client, &page_url)?;
     parse_page(&html, &page_url, family)
 }
 

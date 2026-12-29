@@ -43,6 +43,57 @@ pub fn detect_cpu_name() -> Option<String> {
     }
 }
 
+/// Send a desktop notification when the platform provides a way to do so.
+/// Returns true when the notification command was launched successfully.
+pub fn notify(title: &str, body: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let has_notify_send = std::env::var_os("PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|dir| dir.join("notify-send").is_file())
+        });
+        if !has_notify_send {
+            return false;
+        }
+        std::process::Command::new("notify-send")
+            .arg(title)
+            .arg(body)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        let escape = |value: &str| value.replace('\'', "''");
+        let script = format!(
+            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+             $template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
+             $texts = $template.GetElementsByTagName('text'); \
+             $texts.Item(0).AppendChild($template.CreateTextNode('{}')) | Out-Null; \
+             $texts.Item(1).AppendChild($template.CreateTextNode('{}')) | Out-Null; \
+             $toast = [Windows.UI.Notifications.ToastNotification]::new($template); \
+             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('gpupdate').Show($toast)",
+            escape(title),
+            escape(body)
+        );
+        hidden_command("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (title, body);
+        false
+    }
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;

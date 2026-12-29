@@ -341,23 +341,10 @@ fn resolve_driver_version(vendor: Vendor, driver: Option<&str>) -> String {
         return String::new();
     }
 
-    if let Some(driver) = driver {
-        if let Some(version) = read_sys_module_version(driver) {
-            let first_line = version.lines().next().unwrap_or("").trim();
-            if let Some(parsed) = parse_nvidia_driver_version(first_line) {
-                return parsed;
-            }
-            if !first_line.is_empty() {
-                return first_line.to_string();
-            }
-        }
-        if let Some(release) = kernel_release() {
-            return release;
-        }
-        return driver.to_string();
-    }
-
-    String::new()
+    // AMD and Intel drivers are userspace Mesa/VA stacks; their installed
+    // version is tracked by the distribution package manager, not by the
+    // kernel module or kernel release.
+    crate::package::installed_graphics_version(vendor).unwrap_or_default()
 }
 
 fn build_pnp_id(device: &PciDevice) -> String {
@@ -608,5 +595,15 @@ mod tests {
             build_pnp_id(&device),
             r"PCI\VEN_10DE&DEV_2504&SUBSYS_263019DA"
         );
+    }
+
+    #[test]
+    fn non_nvidia_driver_version_never_returns_kernel_release() {
+        // On non-Linux hosts no package manager detection is available, so the
+        // lookup must yield an empty string rather than a kernel/module version.
+        if !cfg!(target_os = "linux") {
+            assert_eq!(resolve_driver_version(Vendor::Amd, Some("amdgpu")), "");
+            assert_eq!(resolve_driver_version(Vendor::Intel, Some("i915")), "");
+        }
     }
 }

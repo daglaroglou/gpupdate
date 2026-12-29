@@ -11,32 +11,45 @@ use sha2::{Digest, Sha256};
 
 use crate::Palette;
 use crate::error::{AppError, AppResult};
+use crate::history::{self, HistoryEvent};
 use crate::updater::download_file;
 use crate::version::NumericVersion;
 
 const RELEASE_API_URL: &str = "https://api.github.com/repos/daglaroglou/gpupdate/releases/latest";
 const CHECKSUM_ASSET_NAME: &str = "SHA256SUMS.txt";
+const SIGNATURE_ASSET_NAME: &str = "SHA256SUMS.txt.sig";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Ed25519 public key (base64) used to verify `SHA256SUMS.txt.sig` from
+/// GitHub releases. The matching private key is stored only as the
+/// `GUPDATE_SIGNING_KEY` repository secret for the release workflow.
+pub const RELEASE_PUBLIC_KEY_BASE64: &str = "d7cKK/VNAIydB7Szmj4VyHO5B/KfeOjZdG1Z2QezJUU=";
 
 /// Environment variable set on the re-launched process so a freshly updated
 /// binary does not immediately try to update itself again.
 pub const SELF_UPDATED_ENV: &str = "GPUPDATE_SELF_UPDATED";
 /// Environment variable that disables the startup update check.
 pub const DISABLE_SELF_UPDATE_ENV: &str = "GPUPDATE_NO_SELF_UPDATE";
+/// Interval between automatic startup update checks.
+pub const STARTUP_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-const WINDOWS_ASSET: &str = "gpupdate-windows-x86_64.exe";
+const WINDOWS_X86_64_ASSET: &str = "gpupdate-windows-x86_64.exe";
+#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+const WINDOWS_ARM64_ASSET: &str = "gpupdate-windows-aarch64.exe";
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const LINUX_ASSET: &str = "gpupdate-linux-x86_64";
+const LINUX_X86_64_ASSET: &str = "gpupdate-linux-x86_64";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const LINUX_ARM64_ASSET: &str = "gpupdate-linux-aarch64";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Release {
     tag_name: String,
     #[serde(default)]
     assets: Vec<ReleaseAsset>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct ReleaseAsset {
     name: String,
     browser_download_url: String,
@@ -46,15 +59,25 @@ struct ReleaseAsset {
 pub fn platform_asset_name() -> Option<&'static str> {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
-        Some(WINDOWS_ASSET)
+        Some(WINDOWS_X86_64_ASSET)
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        Some(WINDOWS_ARM64_ASSET)
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        Some(LINUX_ASSET)
+        Some(LINUX_X86_64_ASSET)
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        Some(LINUX_ARM64_ASSET)
     }
     #[cfg(not(any(
         all(target_os = "windows", target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "x86_64")
+        all(target_os = "windows", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64")
     )))]
     {
         None
@@ -88,6 +111,60 @@ fn checksum_for(checksums: &str, file_name: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut output = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut ended = false;
+
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            ended = true;
+            continue;
+        }
+        if ended {
+            return None;
+        }
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32;
+        buffer = (buffer << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            output.push(((buffer >> bits) & 0xff) as u8);
+        }
+    }
+    if bits >= 6 {
+        return None;
+    }
+    Some(output)
+}
+
+/// Verify an Ed25519 signature (both key and signature base64 encoded).
+pub fn verify_signature(public_key_base64: &str, message: &[u8], signature_base64: &str) -> bool {
+    let Some(public_key) = decode_base64(public_key_base64) else {
+        return false;
+    };
+    let Some(signature) = decode_base64(signature_base64) else {
+        return false;
+    };
+    if public_key.len() != 32 || signature.len() != 64 {
+        return false;
+    }
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public_key.as_slice())
+        .verify(message, signature.as_slice())
+        .is_ok()
 }
 
 fn sha256_file(path: &Path) -> AppResult<String> {
@@ -170,71 +247,86 @@ fn rerun_updated(exe: &Path) -> AppResult<ExitCode> {
     Ok(ExitCode::from(code as u8))
 }
 
-fn fetch_release(client: &Client) -> Option<Release> {
-    client
-        .get(RELEASE_API_URL)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .and_then(|response| response.error_for_status())
-        .and_then(|response| response.json::<Release>())
-        .ok()
+fn update_client() -> AppResult<Client> {
+    Ok(Client::builder()
+        .user_agent(format!("gpupdate/{CURRENT_VERSION}"))
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .build()?)
 }
 
-fn fetch_checksums(client: &Client, url: &str) -> AppResult<String> {
+fn fetch_release(client: &Client) -> AppResult<Release> {
+    let response = client
+        .get(RELEASE_API_URL)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()?
+        .error_for_status()?;
+    Ok(response.json::<Release>()?)
+}
+
+fn fetch_text(client: &Client, url: &str) -> AppResult<String> {
     Ok(client.get(url).send()?.error_for_status()?.text()?)
 }
 
-/// Check GitHub Releases for a newer gpupdate build, download and verify it,
-/// replace the current executable, and re-run it with the original arguments.
-///
-/// Returns `Ok(Some(exit_code))` when this process re-ran the updated binary
-/// and should exit with the returned code. Returns `Ok(None)` when there is no
-/// update available (or the check could not be completed offline).
-pub fn ensure_updated(palette: Palette) -> AppResult<Option<ExitCode>> {
-    let Some(asset_name) = platform_asset_name() else {
-        return Ok(None);
-    };
-
-    let exe = std::env::current_exe()?;
-    cleanup_old_binary(&exe);
-
-    let client = Client::builder()
-        .user_agent(format!("gpupdate/{CURRENT_VERSION}"))
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(8))
-        .build()?;
-
-    let Some(release) = fetch_release(&client) else {
-        return Ok(None);
-    };
+/// Returns the version of `release` when it is newer than the running binary.
+fn newer_version(release: &Release) -> AppResult<Option<NumericVersion>> {
     let Some(latest) = version_from_tag(&release.tag_name) else {
-        return Ok(None);
+        return Err(AppError::msg(format!(
+            "Could not parse release tag '{}'.",
+            release.tag_name
+        )));
     };
     let Some(current) = NumericVersion::parse(CURRENT_VERSION) else {
-        return Ok(None);
-    };
-    if latest <= current {
-        return Ok(None);
-    }
-
-    let Some(asset) = release.assets.iter().find(|a| a.name == asset_name) else {
         return Err(AppError::msg(format!(
+            "Could not parse current version '{CURRENT_VERSION}'."
+        )));
+    };
+    if latest > current {
+        Ok(Some(latest))
+    } else {
+        Ok(None)
+    }
+}
+
+fn find_asset<'a>(release: &'a Release, name: &str) -> Option<&'a ReleaseAsset> {
+    release.assets.iter().find(|asset| asset.name == name)
+}
+
+fn apply_update(
+    client: &Client,
+    release: &Release,
+    asset_name: &str,
+    exe: &Path,
+    palette: Palette,
+) -> AppResult<()> {
+    let asset = find_asset(release, asset_name).ok_or_else(|| {
+        AppError::msg(format!(
             "Release {} does not include asset {asset_name}.",
             release.tag_name
-        )));
-    };
-    let Some(checksum_asset) = release
-        .assets
-        .iter()
-        .find(|a| a.name == CHECKSUM_ASSET_NAME)
-    else {
-        return Err(AppError::msg(format!(
+        ))
+    })?;
+    let checksum_asset = find_asset(release, CHECKSUM_ASSET_NAME).ok_or_else(|| {
+        AppError::msg(format!(
             "Release {} does not include {CHECKSUM_ASSET_NAME}.",
             release.tag_name
-        )));
-    };
+        ))
+    })?;
+    let signature_asset = find_asset(release, SIGNATURE_ASSET_NAME).ok_or_else(|| {
+        AppError::msg(format!(
+            "Release {} does not include a signed {SIGNATURE_ASSET_NAME}; refusing to self-update.",
+            release.tag_name
+        ))
+    })?;
 
-    let checksums = fetch_checksums(&client, &checksum_asset.browser_download_url)?;
+    let checksums = fetch_text(client, &checksum_asset.browser_download_url)?;
+    let signature = fetch_text(client, &signature_asset.browser_download_url)?;
+    if !verify_signature(RELEASE_PUBLIC_KEY_BASE64, checksums.as_bytes(), &signature) {
+        return Err(AppError::msg(format!(
+            "Release signature verification failed for {CHECKSUM_ASSET_NAME} ({}). Refusing to self-update.",
+            release.tag_name
+        )));
+    }
+
     let Some(expected_hash) = checksum_for(&checksums, asset_name) else {
         return Err(AppError::msg(format!(
             "No checksum found for {asset_name} in {CHECKSUM_ASSET_NAME}."
@@ -248,7 +340,7 @@ pub fn ensure_updated(palette: Palette) -> AppResult<Option<ExitCode>> {
         release.tag_name
     );
 
-    let staged = staged_path(&exe);
+    let staged = staged_path(exe);
     let download_client = crate::http::make_download_client()?;
     if let Err(err) = download_file(
         &download_client,
@@ -274,7 +366,78 @@ pub fn ensure_updated(palette: Palette) -> AppResult<Option<ExitCode>> {
         )));
     }
 
-    replace_binary(&exe, &staged)?;
+    replace_binary(exe, &staged)?;
+    Ok(())
+}
+
+fn throttle_file() -> PathBuf {
+    crate::config::cache_dir().join("self-update-check")
+}
+
+/// Return true when a startup check is due given the last-check timestamp.
+pub fn throttle_due_at(path: &Path, now: u64, interval_secs: u64) -> bool {
+    if interval_secs == 0 {
+        return true;
+    }
+    let last = fs::read_to_string(path)
+        .ok()
+        .and_then(|content| content.trim().parse::<u64>().ok());
+    match last {
+        Some(last) => now.saturating_sub(last) >= interval_secs,
+        None => true,
+    }
+}
+
+fn startup_interval_secs() -> u64 {
+    std::env::var("GPUPDATE_SELF_UPDATE_INTERVAL_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(STARTUP_CHECK_INTERVAL_SECS)
+}
+
+fn startup_check_due(now: u64) -> bool {
+    throttle_due_at(&throttle_file(), now, startup_interval_secs())
+}
+
+fn mark_startup_check(now: u64) {
+    let path = throttle_file();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, now.to_string());
+}
+
+/// Check GitHub Releases for a newer gpupdate build, download it, verify its
+/// Ed25519 signature and SHA-256 checksum, replace the current executable, and
+/// re-run it with the original arguments.
+///
+/// Returns `Ok(Some(exit_code))` when this process re-ran the updated binary
+/// and should exit with the returned code. Returns `Ok(None)` when there is no
+/// update available, the check is throttled, or the check could not be
+/// completed offline.
+pub fn ensure_updated(palette: Palette) -> AppResult<Option<ExitCode>> {
+    let Some(asset_name) = platform_asset_name() else {
+        return Ok(None);
+    };
+    let now = history::now_unix();
+    if !startup_check_due(now) {
+        return Ok(None);
+    }
+    mark_startup_check(now);
+
+    let exe = std::env::current_exe()?;
+    cleanup_old_binary(&exe);
+
+    let client = update_client()?;
+    let release = match fetch_release(&client) {
+        Ok(release) => release,
+        Err(_) => return Ok(None),
+    };
+    let Some(_latest) = newer_version(&release)? else {
+        return Ok(None);
+    };
+
+    apply_update(&client, &release, asset_name, &exe, palette)?;
     eprintln!(
         "{} Updated to gpupdate {}. Re-running...",
         palette.green("✔"),
@@ -283,16 +446,74 @@ pub fn ensure_updated(palette: Palette) -> AppResult<Option<ExitCode>> {
     rerun_updated(&exe).map(Some)
 }
 
+/// Handle the explicit `gpupdate self-update` command.
+///
+/// With `check_only`, prints whether an update is available and returns exit
+/// code 100 when one is available (0 when up to date). Otherwise downloads,
+/// verifies, and installs the update without re-running the command.
+pub fn explicit_update(palette: Palette, check_only: bool) -> AppResult<ExitCode> {
+    let Some(asset_name) = platform_asset_name() else {
+        return Err(AppError::msg(
+            "Self-update is not available for this platform/architecture.",
+        ));
+    };
+    let client = update_client()?;
+    let release = fetch_release(&client)?;
+    let Some(latest) = newer_version(&release)? else {
+        println!(
+            "{} gpupdate v{CURRENT_VERSION} is up to date (latest release: {}).",
+            palette.green("✔"),
+            release.tag_name
+        );
+        return Ok(ExitCode::SUCCESS);
+    };
+
+    if check_only {
+        println!(
+            "Update available: v{CURRENT_VERSION} -> {} ({latest})",
+            release.tag_name
+        );
+        return Ok(ExitCode::from(100));
+    }
+
+    let exe = std::env::current_exe()?;
+    cleanup_old_binary(&exe);
+    apply_update(&client, &release, asset_name, &exe, palette)?;
+    println!(
+        "{} Updated to gpupdate {}. Re-run gpupdate to use the new version.",
+        palette.green("✔"),
+        release.tag_name
+    );
+    history::record(
+        HistoryEvent::now("self_update", "updated")
+            .with_versions(
+                Some(CURRENT_VERSION.to_string()),
+                Some(release.tag_name.clone()),
+            )
+            .with_details("signature verified"),
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ring::signature::Ed25519KeyPair;
+
+    // Test-only key pair (not used for real releases).
+    const TEST_SEED_BASE64: &str = "aTfOA860wCcu1NjeKAbSZRbBUfISZZeOMya2C71/7Y4=";
+    const TEST_PUBLIC_BASE64: &str = "x+pYJ0bWpNBe8NBlnTwLZ5gY/ZvO0ZlJcpyyBliNjUQ=";
 
     #[test]
     fn selects_asset_for_current_platform() {
         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-        assert_eq!(platform_asset_name(), Some(WINDOWS_ASSET));
+        assert_eq!(platform_asset_name(), Some(WINDOWS_X86_64_ASSET));
+        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+        assert_eq!(platform_asset_name(), Some(WINDOWS_ARM64_ASSET));
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        assert_eq!(platform_asset_name(), Some(LINUX_ASSET));
+        assert_eq!(platform_asset_name(), Some(LINUX_X86_64_ASSET));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        assert_eq!(platform_asset_name(), Some(LINUX_ARM64_ASSET));
     }
 
     #[test]
@@ -335,5 +556,81 @@ mod tests {
         let exe = Path::new("/tmp/gpupdate");
         assert_eq!(staged_path(exe), PathBuf::from("/tmp/gpupdate.update"));
         assert_eq!(old_path(exe), PathBuf::from("/tmp/gpupdate.old"));
+    }
+
+    #[test]
+    fn decodes_base64() {
+        assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(decode_base64("aGVsbG8").unwrap(), b"hello");
+        assert_eq!(decode_base64("").unwrap(), Vec::<u8>::new());
+        assert!(decode_base64("a").is_none());
+        assert!(decode_base64("not base64!").is_none());
+        assert!(decode_base64("aGVsbG8=trailing").is_none());
+    }
+
+    #[test]
+    fn verifies_ed25519_signatures() {
+        let seed = decode_base64(TEST_SEED_BASE64).unwrap();
+        let keypair = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let message = b"checksum file contents";
+        let signature = keypair.sign(message);
+        let signature_b64 = encode_base64_for_test(signature.as_ref());
+
+        assert!(verify_signature(
+            TEST_PUBLIC_BASE64,
+            message,
+            &signature_b64
+        ));
+        assert!(!verify_signature(
+            TEST_PUBLIC_BASE64,
+            b"tampered",
+            &signature_b64
+        ));
+        assert!(!verify_signature(
+            RELEASE_PUBLIC_KEY_BASE64,
+            message,
+            &signature_b64
+        ));
+        assert!(!verify_signature(TEST_PUBLIC_BASE64, message, "invalid"));
+    }
+
+    fn encode_base64_for_test(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(n & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn throttles_startup_checks() {
+        let dir =
+            std::env::temp_dir().join(format!("gpupdate-throttle-test-{}", std::process::id()));
+        let path = dir.join("last-check");
+        let _ = fs::remove_file(&path);
+        assert!(throttle_due_at(&path, 1_000, 86_400));
+        let _ = fs::create_dir_all(&dir);
+        fs::write(&path, "1000").unwrap();
+        assert!(!throttle_due_at(&path, 1_000 + 86_399, 86_400));
+        assert!(throttle_due_at(&path, 1_000 + 86_400, 86_400));
+        assert!(throttle_due_at(&path, 1_000, 0));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

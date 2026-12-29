@@ -1,0 +1,30 @@
+{
+  "version": "0.4.0",
+  "description": "Check for, download, and install GPU driver updates",
+  "homepage": "https://github.com/daglaroglou/gpupdate",
+  "license": "Unknown",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/daglaroglou/gpupdate/releases/download/v0.4.0/gpupdate-windows-x86_64.exe#/gpupdate.exe",
+      "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "arm64": {
+      "url": "https://github.com/daglaroglou/gpupdate/releases/download/v0.4.0/gpupdate-windows-aarch64.exe#/gpupdate.exe",
+      "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "bin": "gpupdate.exe",
+  "checkver": {
+    "github": "https://github.com/daglaroglou/gpupdate"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/daglaroglou/gpupdate/releases/download/v$version/gpupdate-windows-x86_64.exe#/gpupdate.exe"
+      },
+      "arm64": {
+        "url": "https://github.com/daglaroglou/gpupdate/releases/download/v$version/gpupdate-windows-aarch64.exe#/gpupdate.exe"
+      }
+    }
+  }
+}

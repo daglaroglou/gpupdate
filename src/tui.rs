@@ -1,5 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,11 +18,12 @@ use ratatui::{DefaultTerminal, Frame};
 use crate::driver::DriverInfo;
 use crate::error::AppResult;
 use crate::gpu::Vendor;
+use crate::history::{self, HistoryEvent};
 use crate::http::make_download_client;
 use crate::sysutil::format_bytes;
 use crate::updater::{
-    GpuStatus, InstallOptions, UpdateStatus, check_gpus, default_download_dir,
-    download_destination, download_file, launch_installer, open_url,
+    DOWNLOAD_CANCELLED_MESSAGE, GpuStatus, InstallOptions, UpdateStatus, check_gpus,
+    download_destination, download_file_cancellable, launch_installer, open_url,
 };
 
 const ACCENT: Color = Color::Cyan;
@@ -46,6 +49,9 @@ enum WorkerMsg {
     DownloadFailed {
         index: usize,
         error: String,
+    },
+    DownloadCancelled {
+        index: usize,
     },
     InstallFinished {
         index: usize,
@@ -129,6 +135,11 @@ struct App {
     download_dir: PathBuf,
     should_quit: bool,
     deferred_install: Option<usize>,
+    cancel_download: Option<Arc<AtomicBool>>,
+    activity_log: Vec<String>,
+    filter: String,
+    filter_editing: bool,
+    auto_refresh_secs: u64,
 }
 
 enum LoopExit {
@@ -138,6 +149,7 @@ enum LoopExit {
 
 impl App {
     fn new(tx: Sender<WorkerMsg>) -> Self {
+        let config = crate::config::get();
         Self {
             tx,
             gpus: Vec::new(),
@@ -153,9 +165,56 @@ impl App {
             notes_scroll: 0,
             last_checked: None,
             started: Instant::now(),
-            download_dir: default_download_dir(),
+            download_dir: crate::config::download_dir(None),
             should_quit: false,
             deferred_install: None,
+            cancel_download: None,
+            activity_log: vec!["Started gpupdate UI".to_string()],
+            filter: String::new(),
+            filter_editing: false,
+            auto_refresh_secs: config.auto_refresh_secs,
+        }
+    }
+
+    fn log(&mut self, message: impl Into<String>) {
+        let elapsed = self.started.elapsed().as_secs();
+        let stamp = format!("{:02}:{:02}", elapsed / 60, elapsed % 60);
+        self.activity_log
+            .push(format!("[{stamp}] {}", message.into()));
+        if self.activity_log.len() > 200 {
+            self.activity_log.remove(0);
+        }
+    }
+
+    fn filtered_indices(&self) -> Vec<usize> {
+        let needle = self.filter.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return (0..self.gpus.len()).collect();
+        }
+        self.gpus
+            .iter()
+            .enumerate()
+            .filter(|(_, status)| {
+                status.gpu.name.to_ascii_lowercase().contains(&needle)
+                    || status
+                        .gpu
+                        .vendor
+                        .label()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn ensure_selection_visible(&mut self) {
+        let visible = self.filtered_indices();
+        if visible.is_empty() {
+            return;
+        }
+        if !visible.contains(&self.selected) {
+            self.selected = visible[0];
+            self.notes_scroll = 0;
         }
     }
 
@@ -164,23 +223,51 @@ impl App {
     }
 
     fn select_next(&mut self) {
-        if self.gpus.is_empty() {
+        let visible = self.filtered_indices();
+        if visible.is_empty() {
             return;
         }
-        self.selected = (self.selected + 1) % self.gpus.len();
+        let pos = visible
+            .iter()
+            .position(|index| *index == self.selected)
+            .unwrap_or(visible.len() - 1);
+        self.selected = visible[(pos + 1) % visible.len()];
         self.notes_scroll = 0;
     }
 
     fn select_previous(&mut self) {
-        if self.gpus.is_empty() {
+        let visible = self.filtered_indices();
+        if visible.is_empty() {
             return;
         }
-        self.selected = if self.selected == 0 {
-            self.gpus.len() - 1
-        } else {
-            self.selected - 1
-        };
+        let pos = visible
+            .iter()
+            .position(|index| *index == self.selected)
+            .unwrap_or(0);
+        self.selected = visible[if pos == 0 { visible.len() - 1 } else { pos - 1 }];
         self.notes_scroll = 0;
+    }
+
+    fn auto_refresh_due(&self) -> bool {
+        if self.auto_refresh_secs == 0
+            || self.loading
+            || self.downloading
+            || self.launching_install
+            || self.confirm_install.is_some()
+            || self.show_help
+            || self.filter_editing
+        {
+            return false;
+        }
+        self.last_checked
+            .is_some_and(|checked| checked.elapsed().as_secs() >= self.auto_refresh_secs)
+    }
+
+    fn maybe_auto_refresh(&mut self) {
+        if self.auto_refresh_due() {
+            self.log("Auto-refresh triggered");
+            self.refresh();
+        }
     }
 
     fn refresh(&mut self) {
@@ -195,6 +282,7 @@ impl App {
         }
         self.loading = true;
         self.notice = Some(Notice::info("Refreshing GPU and driver information..."));
+        self.log("Refreshing GPU and driver information");
         spawn_refresh(self.tx.clone());
     }
 
@@ -220,7 +308,9 @@ impl App {
             return;
         };
 
-        let destination = download_destination(&self.download_dir, &driver, status.gpu.vendor);
+        let vendor = status.gpu.vendor;
+        let gpu_name = status.gpu.name.clone();
+        let destination = download_destination(&self.download_dir, &driver, vendor);
         if !force && destination.exists() {
             let size = fs::metadata(&destination).map(|m| m.len()).unwrap_or(0);
             if size > 0 {
@@ -239,20 +329,33 @@ impl App {
             total: None,
             speed_bps: 0.0,
         });
-        self.notice = Some(Notice::info(format!(
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_download = Some(cancel.clone());
+        let message = format!(
             "Downloading {} v{} to {}...",
-            status.gpu.name,
+            gpu_name,
             driver.version,
             destination.display()
-        )));
+        );
+        self.notice = Some(Notice::info(message.clone()));
+        self.log(message);
         spawn_download(
             self.tx.clone(),
             index,
             driver,
-            status.gpu.vendor,
+            vendor,
             self.download_dir.clone(),
             force,
+            cancel,
         );
+    }
+
+    fn cancel_active_download(&mut self) {
+        if let Some(cancel) = &self.cancel_download {
+            cancel.store(true, Ordering::Relaxed);
+            self.notice = Some(Notice::info("Cancelling download..."));
+            self.log("Cancelling download");
+        }
     }
 
     fn request_install(&mut self, index: usize) {
@@ -291,16 +394,22 @@ impl App {
         let Some(driver) = status.latest.clone() else {
             return;
         };
-        let destination = download_destination(&self.download_dir, &driver, status.gpu.vendor);
+        let vendor = status.gpu.vendor;
+        let gpu_name = status.gpu.name.clone();
+        let destination = download_destination(&self.download_dir, &driver, vendor);
         if destination.exists() {
             self.launching_install = true;
-            self.notice = Some(Notice::info(format!(
-                "Launching installer for {} (administrator permission required)...",
-                status.gpu.name
-            )));
-            spawn_install(self.tx.clone(), index, destination, status.gpu.vendor);
+            let message = format!(
+                "Launching installer for {gpu_name} (administrator permission required)..."
+            );
+            self.notice = Some(Notice::info(message.clone()));
+            self.log(message);
+            spawn_install(self.tx.clone(), index, destination, vendor);
         } else {
             self.pending_install = Some(index);
+            self.log(format!(
+                "Installer for {gpu_name} not downloaded; starting download"
+            ));
             self.start_download(index, false);
         }
     }
@@ -338,14 +447,16 @@ impl App {
                     .and_then(|name| self.gpus.iter().position(|s| s.gpu.name == name))
                     .unwrap_or(0)
                     .min(self.gpus.len().saturating_sub(1));
+                self.ensure_selection_visible();
                 self.notes_scroll = 0;
                 self.loading = false;
                 self.last_checked = Some(Instant::now());
+                history::record_check_statuses(&self.gpus);
 
                 if self.gpus.is_empty() {
-                    self.notice = Some(Notice::warning(
-                        "No physical display adapters were detected.",
-                    ));
+                    let message = "No physical display adapters were detected.".to_string();
+                    self.notice = Some(Notice::warning(message.clone()));
+                    self.log(message);
                 } else {
                     let updates = self
                         .gpus
@@ -357,6 +468,13 @@ impl App {
                         .iter()
                         .filter(|s| s.status == UpdateStatus::Error)
                         .count();
+                    let summary = format!(
+                        "Checked {} GPU(s): {} update(s), {} error(s)",
+                        self.gpus.len(),
+                        updates,
+                        errors
+                    );
+                    self.log(summary);
                     if updates > 0 {
                         let action = if cfg!(target_os = "linux") {
                             "Press i to install."
@@ -382,6 +500,7 @@ impl App {
             WorkerMsg::RefreshDone(Err(err)) => {
                 self.loading = false;
                 self.notice = Some(Notice::error(format!("Refresh failed: {err}")));
+                self.log(format!("Refresh failed: {err}"));
             }
             WorkerMsg::DownloadProgress {
                 index,
@@ -399,17 +518,25 @@ impl App {
             }
             WorkerMsg::DownloadDone { index, path, size } => {
                 self.downloading = false;
+                self.cancel_download = None;
                 self.progress = None;
                 let file_name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| path.display().to_string());
-                self.notice = Some(Notice::success(format!(
+                let message = format!(
                     "Downloaded {} ({}) to {}",
                     file_name,
                     format_bytes(size),
                     self.download_dir.display()
-                )));
+                );
+                self.notice = Some(Notice::success(message.clone()));
+                self.log(message);
+                record_tui_download(
+                    self.gpus.get(index),
+                    "completed",
+                    path.display().to_string(),
+                );
                 if self.pending_install == Some(index) {
                     self.pending_install = None;
                     self.launch_for(index);
@@ -417,11 +544,26 @@ impl App {
             }
             WorkerMsg::DownloadFailed { index, error } => {
                 self.downloading = false;
+                self.cancel_download = None;
                 self.progress = None;
                 if self.pending_install == Some(index) {
                     self.pending_install = None;
                 }
-                self.notice = Some(Notice::error(format!("Download failed: {error}")));
+                let message = format!("Download failed: {error}");
+                self.notice = Some(Notice::error(message.clone()));
+                self.log(message);
+                record_tui_download(self.gpus.get(index), "failed", error);
+            }
+            WorkerMsg::DownloadCancelled { index } => {
+                self.downloading = false;
+                self.cancel_download = None;
+                self.progress = None;
+                if self.pending_install == Some(index) {
+                    self.pending_install = None;
+                }
+                let message = "Download cancelled.".to_string();
+                self.notice = Some(Notice::warning(message.clone()));
+                self.log(message);
             }
             WorkerMsg::InstallFinished { index, result } => {
                 self.launching_install = false;
@@ -430,29 +572,62 @@ impl App {
                     .get(index)
                     .map(|s| s.gpu.name.clone())
                     .unwrap_or_else(|| "GPU".to_string());
+                if let Some(status) = self.gpus.get(index) {
+                    history::record(install_history_event(status, &result));
+                }
                 match result {
                     Ok(Some(0)) => {
-                        self.notice = Some(Notice::success(format!(
-                            "Installer for {gpu_name} completed. Reboot if prompted."
-                        )));
+                        let message =
+                            format!("Installer for {gpu_name} completed. Reboot if prompted.");
+                        self.notice = Some(Notice::success(message.clone()));
+                        self.log(message);
                     }
                     Ok(Some(code)) => {
-                        self.notice = Some(Notice::warning(format!(
+                        let message = format!(
                             "Installer for {gpu_name} exited with code {code}. A reboot may be required."
-                        )));
+                        );
+                        self.notice = Some(Notice::warning(message.clone()));
+                        self.log(message);
                     }
                     Ok(None) => {
-                        self.notice = Some(Notice::success(format!(
+                        let message = format!(
                             "Installer for {gpu_name} launched. Follow the prompts; a reboot may be required."
-                        )));
+                        );
+                        self.notice = Some(Notice::success(message.clone()));
+                        self.log(message);
                     }
                     Err(err) => {
-                        self.notice =
-                            Some(Notice::error(format!("Could not launch installer: {err}")));
+                        let message = format!("Could not launch installer: {err}");
+                        self.notice = Some(Notice::error(message.clone()));
+                        self.log(message);
                     }
                 }
             }
         }
+    }
+
+    fn handle_filter_key(&mut self, key: KeyEvent) -> bool {
+        if !self.filter_editing {
+            return false;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter => {
+                self.filter_editing = false;
+            }
+            KeyCode::Backspace => {
+                self.filter.pop();
+                self.ensure_selection_visible();
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.filter.push(c);
+                self.ensure_selection_visible();
+            }
+            _ => {}
+        }
+        true
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
@@ -469,6 +644,10 @@ impl App {
             return;
         }
 
+        if self.handle_filter_key(key) {
+            return;
+        }
+
         if let Some(index) = self.confirm_install {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
@@ -478,27 +657,51 @@ impl App {
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                     self.confirm_install = None;
                     self.notice = Some(Notice::info("Install cancelled."));
+                    self.log("Install cancelled");
                 }
                 _ => {}
             }
             return;
         }
 
+        if self.downloading
+            && matches!(
+                key.code,
+                KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Esc
+            )
+        {
+            self.cancel_active_download();
+            return;
+        }
+
         match key.code {
-            KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
+            KeyCode::Char('q') | KeyCode::Char('Q') => {
                 self.should_quit = true;
+            }
+            KeyCode::Esc => {
+                if !self.filter.is_empty() {
+                    self.filter.clear();
+                    self.ensure_selection_visible();
+                } else {
+                    self.should_quit = true;
+                }
+            }
+            KeyCode::Char('/') => {
+                self.filter_editing = true;
             }
             KeyCode::Up | KeyCode::Char('k') => self.select_previous(),
             KeyCode::Down | KeyCode::Char('j') => self.select_next(),
             KeyCode::Home | KeyCode::Char('g') => {
-                if !self.gpus.is_empty() {
-                    self.selected = 0;
+                let visible = self.filtered_indices();
+                if let Some(first) = visible.first() {
+                    self.selected = *first;
                     self.notes_scroll = 0;
                 }
             }
             KeyCode::End | KeyCode::Char('G') => {
-                if !self.gpus.is_empty() {
-                    self.selected = self.gpus.len() - 1;
+                let visible = self.filtered_indices();
+                if let Some(last) = visible.last() {
+                    self.selected = *last;
                     self.notes_scroll = 0;
                 }
             }
@@ -526,6 +729,45 @@ fn spawn_refresh(tx: Sender<WorkerMsg>) {
     });
 }
 
+fn record_tui_download(status: Option<&GpuStatus>, outcome: &str, details: String) {
+    let mut event = HistoryEvent::now("download", outcome).with_details(details);
+    if let Some(status) = status {
+        event = event
+            .with_gpu(status.gpu.name.clone(), status.gpu.vendor.label())
+            .with_versions(
+                Some(status.installed_version.clone()),
+                status.latest.as_ref().map(|d| d.version.clone()),
+            );
+    }
+    history::record(event);
+}
+
+fn install_history_event(status: &GpuStatus, result: &Result<Option<i32>, String>) -> HistoryEvent {
+    let mut event = HistoryEvent::now("install", "failed")
+        .with_gpu(status.gpu.name.clone(), status.gpu.vendor.label())
+        .with_versions(
+            Some(status.installed_version.clone()),
+            status.latest.as_ref().map(|d| d.version.clone()),
+        );
+    match result {
+        Ok(Some(0)) => {
+            event.status = "completed".to_string();
+            event.details = Some("installer completed".to_string());
+        }
+        Ok(Some(code)) => {
+            event.details = Some(format!("installer exit code {code}"));
+        }
+        Ok(None) => {
+            event.status = "launched".to_string();
+            event.details = Some("installer launched".to_string());
+        }
+        Err(err) => {
+            event.details = Some(err.clone());
+        }
+    }
+    event
+}
+
 fn spawn_download(
     tx: Sender<WorkerMsg>,
     index: usize,
@@ -533,6 +775,7 @@ fn spawn_download(
     vendor: Vendor,
     dir: PathBuf,
     force: bool,
+    cancel: Arc<AtomicBool>,
 ) {
     thread::spawn(move || {
         let destination = download_destination(&dir, &driver, vendor);
@@ -546,6 +789,14 @@ fn spawn_download(
                 });
                 return;
             }
+        }
+
+        if let Err(err) = crate::safety::ensure_download_space(&destination, &driver.file_size) {
+            let _ = tx.send(WorkerMsg::DownloadFailed {
+                index,
+                error: err.to_string(),
+            });
+            return;
         }
 
         let client = match make_download_client() {
@@ -564,10 +815,11 @@ fn spawn_download(
         let mut last_bytes: u64 = 0;
         let mut speed_bps: f64 = 0.0;
 
-        let result = download_file(
+        let result = download_file_cancellable(
             &client,
             &driver.download_url,
             &destination,
+            &cancel,
             |downloaded, total| {
                 let now = Instant::now();
                 let elapsed = now.duration_since(last_time).as_secs_f64();
@@ -599,6 +851,9 @@ fn spawn_download(
                     size,
                 });
             }
+            Err(err) if err.to_string() == DOWNLOAD_CANCELLED_MESSAGE => {
+                let _ = tx.send(WorkerMsg::DownloadCancelled { index });
+            }
             Err(err) => {
                 let _ = tx.send(WorkerMsg::DownloadFailed {
                     index,
@@ -611,8 +866,9 @@ fn spawn_download(
 
 fn spawn_install(tx: Sender<WorkerMsg>, index: usize, path: PathBuf, vendor: Vendor) {
     thread::spawn(move || {
-        let result =
-            launch_installer(&path, &InstallOptions::default(), vendor).map_err(|e| e.to_string());
+        let result = crate::safety::verify_installer(&path, vendor)
+            .and_then(|()| launch_installer(&path, &InstallOptions::default(), vendor))
+            .map_err(|e| e.to_string());
         let _ = tx.send(WorkerMsg::InstallFinished { index, result });
     });
 }
@@ -668,7 +924,25 @@ fn run_install_outside_tui(status: Option<GpuStatus>) -> Notice {
         status.gpu.name,
         package.manager.label()
     );
-    let notice = match crate::package::install_package(package, &InstallOptions::default()) {
+    let result = crate::package::install_package(package, &InstallOptions::default());
+    let event = match &result {
+        Ok(()) => HistoryEvent::now("install", "installed")
+            .with_gpu(status.gpu.name.clone(), status.gpu.vendor.label())
+            .with_versions(
+                Some(status.installed_version.clone()),
+                Some(driver.version.clone()),
+            )
+            .with_details(format!("{} ({})", package.package, package.manager.label())),
+        Err(err) => HistoryEvent::now("install", "failed")
+            .with_gpu(status.gpu.name.clone(), status.gpu.vendor.label())
+            .with_versions(
+                Some(status.installed_version.clone()),
+                Some(driver.version.clone()),
+            )
+            .with_details(err.to_string()),
+    };
+    history::record(event);
+    let notice = match result {
         Ok(()) => Notice::success(format!(
             "Driver package {} installed. A reboot may be required.",
             package.package
@@ -695,6 +969,7 @@ fn run_loop(
                 Err(TryRecvError::Disconnected) => break,
             }
         }
+        app.maybe_auto_refresh();
 
         terminal.draw(|frame| draw(frame, app))?;
 
@@ -749,8 +1024,10 @@ fn draw(frame: &mut Frame, app: &mut App) {
     let main = Layout::horizontal([Constraint::Percentage(47), Constraint::Percentage(53)])
         .spacing(1)
         .split(chunks[1]);
+    let right = Layout::vertical([Constraint::Min(8), Constraint::Length(6)]).split(main[1]);
     draw_gpu_table(frame, app, main[0]);
-    draw_details(frame, app, main[1]);
+    draw_details(frame, app, right[0]);
+    draw_activity(frame, app, right[1]);
     draw_status(frame, app, chunks[2]);
     draw_footer(frame, app, chunks[3]);
 
@@ -847,6 +1124,23 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(MUTED),
         ));
     }
+    if app.auto_refresh_secs > 0 {
+        let refresh_label = match app.last_checked {
+            Some(checked) => {
+                let remaining = app
+                    .auto_refresh_secs
+                    .saturating_sub(checked.elapsed().as_secs());
+                if remaining == 0 {
+                    "Auto-refresh due".to_string()
+                } else {
+                    format!("Auto-refresh in {}m", remaining.div_ceil(60))
+                }
+            }
+            None => format!("Auto-refresh {}m", app.auto_refresh_secs.div_ceil(60)),
+        };
+        spans.push(Span::styled("  •  ", Style::default().fg(MUTED)));
+        spans.push(Span::styled(refresh_label, Style::default().fg(MUTED)));
+    }
 
     let block = panel_block("GPU Driver Updater");
     let paragraph = Paragraph::new(Line::from(spans))
@@ -856,7 +1150,14 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_gpu_table(frame: &mut Frame, app: &mut App, area: Rect) {
-    let block = panel_block("GPUs");
+    let title = if app.filter_editing {
+        format!("GPUs — filter: {}_  (Enter apply, Esc cancel)", app.filter)
+    } else if !app.filter.is_empty() {
+        format!("GPUs — filter: {}  (/ edit, Esc clear)", app.filter)
+    } else {
+        "GPUs".to_string()
+    };
+    let block = panel_block(&title);
 
     if app.gpus.is_empty() {
         let (text, color) = if app.loading {
@@ -873,6 +1174,20 @@ fn draw_gpu_table(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
+    let visible = app.filtered_indices();
+    if visible.is_empty() {
+        let paragraph = Paragraph::new(Text::from(format!(
+            "No GPUs match filter \"{}\".\nPress Esc to clear the filter.",
+            app.filter
+        )))
+        .style(Style::default().fg(WARN))
+        .alignment(Alignment::Center)
+        .wrap(Wrap { trim: true })
+        .block(block);
+        frame.render_widget(paragraph, area);
+        return;
+    }
+
     let header = Row::new(vec![
         Cell::from("#"),
         Cell::from("GPU"),
@@ -882,11 +1197,10 @@ fn draw_gpu_table(frame: &mut Frame, app: &mut App, area: Rect) {
     ])
     .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
 
-    let rows: Vec<Row> = app
-        .gpus
+    let rows: Vec<Row> = visible
         .iter()
-        .enumerate()
-        .map(|(i, status)| {
+        .map(|&i| {
+            let status = &app.gpus[i];
             let selected = i == app.selected;
             let (status_label, status_color) = status_badge(status.status);
             let row_style = if selected {
@@ -941,6 +1255,26 @@ fn draw_gpu_table(frame: &mut Frame, app: &mut App, area: Rect) {
     .column_spacing(1)
     .block(block);
     frame.render_widget(table, area);
+}
+
+fn draw_activity(frame: &mut Frame, app: &App, area: Rect) {
+    let block = panel_block("Activity");
+    let inner_height = area.height.saturating_sub(2) as usize;
+    let lines: Vec<Line> = app
+        .activity_log
+        .iter()
+        .rev()
+        .take(inner_height.max(1))
+        .rev()
+        .map(|line| Line::from(Span::styled(line.clone(), Style::default().fg(Color::Gray))))
+        .collect();
+    let content = if lines.is_empty() {
+        Text::from("No activity yet.")
+    } else {
+        Text::from(lines)
+    };
+    let paragraph = Paragraph::new(content).block(block);
+    frame.render_widget(paragraph, area);
 }
 
 fn draw_details(frame: &mut Frame, app: &App, area: Rect) {
@@ -1098,6 +1432,24 @@ fn draw_details(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled(message.clone(), Style::default().fg(status_color)),
         ]));
     }
+    if let Some(event) = history::last_install_for(&status.gpu.name) {
+        let detail = match event.to_version.as_deref() {
+            Some(version) if !version.is_empty() => format!(
+                "{}  {}  {version}",
+                history::format_timestamp(event.timestamp),
+                event.status
+            ),
+            _ => format!(
+                "{}  {}",
+                history::format_timestamp(event.timestamp),
+                event.status
+            ),
+        };
+        top_lines.push(Line::from(vec![
+            label("Last install"),
+            Span::styled(detail, Style::default().fg(Color::Gray)),
+        ]));
+    }
 
     let inner_chunks = Layout::vertical([
         Constraint::Length((top_lines.len() as u16 + 1).min(inner.height.saturating_sub(3))),
@@ -1228,12 +1580,13 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(paragraph, area);
 }
 
-fn draw_footer(frame: &mut Frame, _app: &App, area: Rect) {
+fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let key_style = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
     let label_style = Style::default().fg(MUTED);
-    let hints: Vec<(&str, &str)> = if cfg!(target_os = "linux") {
+    let mut hints: Vec<(&str, &str)> = if cfg!(target_os = "linux") {
         vec![
             ("↑/↓", "Select"),
+            ("/", "Filter"),
             ("r", "Refresh"),
             ("i", "Install"),
             ("o", "Open guide"),
@@ -1244,6 +1597,7 @@ fn draw_footer(frame: &mut Frame, _app: &App, area: Rect) {
     } else {
         vec![
             ("↑/↓", "Select"),
+            ("/", "Filter"),
             ("r", "Refresh"),
             ("d", "Download"),
             ("i", "Install"),
@@ -1253,6 +1607,9 @@ fn draw_footer(frame: &mut Frame, _app: &App, area: Rect) {
             ("q", "Quit"),
         ]
     };
+    if app.downloading {
+        hints.insert(0, ("x", "Cancel download"));
+    }
     let mut spans = Vec::new();
     for (idx, (key, label)) in hints.iter().enumerate() {
         if idx > 0 {
@@ -1390,6 +1747,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
     let mut entries: Vec<(&str, &str)> = vec![
         ("↑/↓ or j/k", "Select a GPU"),
         ("Home/End or g/G", "Jump to first/last GPU"),
+        ("/", "Filter GPUs by name or vendor (Esc clears)"),
         ("r", "Refresh GPU and driver information"),
     ];
     if cfg!(target_os = "linux") {
@@ -1415,6 +1773,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
     };
     entries.extend([
         ("o", open_desc),
+        ("x", "Cancel an in-progress download"),
         ("PgUp/PgDn or [ ]", scroll_desc),
         ("?", "Show / hide this help"),
         ("q or Esc", "Quit"),
@@ -1429,7 +1788,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         if cfg!(target_os = "linux") {
-            "Automatic package updates support NVIDIA, AMD, and Intel GPUs on Arch-based and Debian-based distributions."
+            "Automatic package updates support NVIDIA, AMD, and Intel GPUs on Arch, Debian/Ubuntu, Fedora/RHEL, and openSUSE/SLES distributions."
         } else {
             "Automatic lookups support NVIDIA, AMD, and Intel GPUs."
         },
@@ -1561,5 +1920,138 @@ mod tests {
         let mut app = App::new(tx);
         let rendered = render_app(&mut app, 100, 30);
         assert!(rendered.contains("Scanning display adapters"));
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn filters_gpus_with_keyboard_input() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        app.loading = false;
+        let mut amd = sample_status(UpdateStatus::UpToDate);
+        amd.gpu.index = 2;
+        amd.gpu.name = "AMD Radeon RX 7900 XTX".into();
+        amd.gpu.vendor = Vendor::Amd;
+        app.gpus = vec![sample_status(UpdateStatus::UpdateAvailable), amd];
+        app.auto_refresh_secs = 0;
+
+        app.handle_key(key(KeyCode::Char('/')));
+        assert!(app.filter_editing);
+        for ch in "amd".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.filtered_indices(), vec![1]);
+        assert_eq!(app.selected, 1);
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.filter_editing);
+        let rendered = render_app(&mut app, 120, 36);
+        assert!(rendered.contains("AMD Radeon RX 7900 XTX"));
+        assert!(!rendered.contains("NVIDIA GeForce RTX 3060"));
+
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.filter.is_empty());
+        assert_eq!(app.filtered_indices().len(), 2);
+        assert_eq!(app.selected, 1);
+        app.select_next();
+        assert_eq!(app.selected, 0);
+        app.select_next();
+        assert_eq!(app.selected, 1);
+        app.select_previous();
+        assert_eq!(app.selected, 0);
+    }
+
+    #[test]
+    fn cancels_active_tui_download() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        app.loading = false;
+        app.auto_refresh_secs = 0;
+        app.gpus = vec![sample_status(UpdateStatus::UpdateAvailable)];
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.downloading = true;
+        app.cancel_download = Some(cancel.clone());
+        app.progress = Some(DownloadState {
+            index: 0,
+            downloaded: 10,
+            total: Some(100),
+            speed_bps: 5.0,
+        });
+        app.handle_key(key(KeyCode::Char('x')));
+        assert!(cancel.load(Ordering::Relaxed));
+        assert_eq!(
+            app.notice.as_ref().map(|n| n.text.as_str()),
+            Some("Cancelling download...")
+        );
+        app.handle_msg(WorkerMsg::DownloadCancelled { index: 0 });
+        assert!(!app.downloading);
+        assert!(app.progress.is_none());
+        assert_eq!(
+            app.notice.as_ref().map(|n| n.text.as_str()),
+            Some("Download cancelled.")
+        );
+        assert!(
+            app.activity_log
+                .iter()
+                .any(|line| line.contains("cancelled"))
+        );
+    }
+
+    #[test]
+    fn auto_refresh_triggers_when_due() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        app.loading = false;
+        app.auto_refresh_secs = 1;
+        app.last_checked = Some(Instant::now() - Duration::from_secs(5));
+        assert!(app.auto_refresh_due());
+        app.filter_editing = true;
+        assert!(!app.auto_refresh_due());
+        app.filter_editing = false;
+        app.confirm_install = Some(0);
+        assert!(!app.auto_refresh_due());
+        app.confirm_install = None;
+        app.auto_refresh_secs = 0;
+        assert!(!app.auto_refresh_due());
+
+        app.auto_refresh_secs = 60;
+        app.last_checked = Some(Instant::now());
+        let rendered = render_app(&mut app, 120, 36);
+        assert!(rendered.contains("Auto-refresh"));
+    }
+
+    #[test]
+    fn renders_activity_log_pane() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        app.auto_refresh_secs = 0;
+        app.loading = false;
+        app.log("Checked 1 GPU(s): 0 update(s), 0 error(s)");
+        let rendered = render_app(&mut app, 120, 36);
+        assert!(rendered.contains("Activity"));
+        assert!(rendered.contains("Checked 1 GPU(s)"));
+    }
+
+    #[test]
+    fn builds_install_history_events() {
+        let status = sample_status(UpdateStatus::UpdateAvailable);
+        let completed = install_history_event(&status, &Ok(Some(0)));
+        assert_eq!(completed.action, "install");
+        assert_eq!(completed.status, "completed");
+        assert_eq!(completed.gpu.as_deref(), Some("NVIDIA GeForce RTX 3060"));
+        assert_eq!(completed.to_version.as_deref(), Some("621.47"));
+
+        let launched = install_history_event(&status, &Ok(None));
+        assert_eq!(launched.status, "launched");
+
+        let failed = install_history_event(&status, &Ok(Some(5)));
+        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.details.as_deref(), Some("installer exit code 5"));
+
+        let error = install_history_event(&status, &Err("boom".into()));
+        assert_eq!(error.status, "failed");
+        assert_eq!(error.details.as_deref(), Some("boom"));
     }
 }

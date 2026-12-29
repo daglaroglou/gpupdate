@@ -4,6 +4,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use serde::{Deserialize, Serialize};
 
@@ -277,7 +278,8 @@ fn check_gpus_linux(gpus: Vec<Gpu>) -> Vec<GpuStatus> {
     let distro = detect_distro();
     let kernel_release = crate::linux::kernel_release().unwrap_or_default();
     let manager = PackageManager::from_family(distro.family);
-    let mut candidates: HashMap<Vendor, Result<PackageCandidate, String>> = HashMap::new();
+    let preference = crate::config::nvidia_module();
+    let mut candidates: HashMap<(Vendor, bool), Result<PackageCandidate, String>> = HashMap::new();
     let mut results = Vec::with_capacity(gpus.len());
 
     for gpu in gpus {
@@ -306,7 +308,7 @@ fn check_gpus_linux(gpus: Vec<Gpu>) -> Vec<GpuStatus> {
         let Some(manager) = manager else {
             results.push(GpuStatus {
                 message: Some(format!(
-                    "Automatic driver updates on Linux are supported on Arch-based and Debian-based distributions; detected '{}'.",
+                    "Automatic driver updates on Linux are supported on Arch, Debian/Ubuntu, Fedora/RHEL, and openSUSE/SLES based distributions; detected '{}'.",
                     distro.name()
                 )),
                 gpu,
@@ -319,8 +321,11 @@ fn check_gpus_linux(gpus: Vec<Gpu>) -> Vec<GpuStatus> {
             continue;
         };
 
-        let candidate_result = candidates.entry(gpu.vendor).or_insert_with(|| {
-            query_package_candidate(&distro, &kernel_release, gpu.vendor).map_err(|e| e.to_string())
+        let open_key = gpu.vendor == Vendor::Nvidia
+            && crate::package::nvidia_open_supported(&gpu.name, gpu.device_id.as_deref());
+        let candidate_result = candidates.entry((gpu.vendor, open_key)).or_insert_with(|| {
+            query_package_candidate(&distro, &kernel_release, &gpu, preference)
+                .map_err(|e| e.to_string())
         });
         let candidate = match candidate_result {
             Ok(candidate) => candidate.clone(),
@@ -572,16 +577,41 @@ pub fn download_destination(dir: &Path, driver: &DriverInfo, vendor: Vendor) -> 
     dir.join(driver_file_name(driver, vendor))
 }
 
+/// Error message returned when a download is cancelled through the flag passed
+/// to [`download_file_cancellable`].
+pub const DOWNLOAD_CANCELLED_MESSAGE: &str = "Download cancelled.";
+
 /// Download a file while reporting progress through `on_progress(downloaded, total)`.
 pub fn download_file<F>(
     client: &reqwest::blocking::Client,
     url: &str,
     destination: &Path,
+    on_progress: F,
+) -> AppResult<u64>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let cancel = AtomicBool::new(false);
+    download_file_cancellable(client, url, destination, &cancel, on_progress)
+}
+
+/// Download a file while allowing another thread to cancel the transfer by
+/// setting `cancel` to `true`. A cancelled download removes its `.part` file
+/// and returns an error whose message is [`DOWNLOAD_CANCELLED_MESSAGE`].
+pub fn download_file_cancellable<F>(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    destination: &Path,
+    cancel: &AtomicBool,
     mut on_progress: F,
 ) -> AppResult<u64>
 where
     F: FnMut(u64, Option<u64>),
 {
+    let cancelled = || cancel.load(AtomicOrdering::Relaxed);
+    if cancelled() {
+        return Err(AppError::msg(DOWNLOAD_CANCELLED_MESSAGE));
+    }
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent).map_err(|source| AppError::CreateDir {
             path: parent.to_path_buf(),
@@ -600,8 +630,14 @@ where
         let mut buffer = vec![0u8; 128 * 1024];
         let mut downloaded: u64 = 0;
         on_progress(0, total);
+        if cancelled() {
+            return Err(AppError::msg(DOWNLOAD_CANCELLED_MESSAGE));
+        }
 
         loop {
+            if cancelled() {
+                return Err(AppError::msg(DOWNLOAD_CANCELLED_MESSAGE));
+            }
             let read = response.read(&mut buffer)?;
             if read == 0 {
                 break;
@@ -609,6 +645,9 @@ where
             file.write_all(&buffer[..read])?;
             downloaded += read as u64;
             on_progress(downloaded, total);
+        }
+        if cancelled() {
+            return Err(AppError::msg(DOWNLOAD_CANCELLED_MESSAGE));
         }
         file.flush()?;
         drop(file);
@@ -921,6 +960,61 @@ mod tests {
         assert_eq!(last.0, payload_len as u64);
         assert_eq!(last.1, Some(payload_len as u64));
         assert_eq!(fs::read(&destination).unwrap(), payload);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancels_download_and_cleans_up_partial_file() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = b"partial-driver-bytes".repeat(64);
+        let payload_len = payload.len();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request_buf = [0u8; 2048];
+            let _ = stream.read(&mut request_buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload_len
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(&payload);
+        });
+
+        let dir = std::env::temp_dir().join(format!("gpupdate-cancel-test-{}", std::process::id()));
+        let destination = dir.join("cancelled.bin");
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let err = download_file_cancellable(
+            &client,
+            &format!("http://{addr}/file.bin"),
+            &destination,
+            &cancel,
+            |downloaded, _| {
+                if downloaded > 0 {
+                    cancel.store(true, AtomicOrdering::Relaxed);
+                }
+            },
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(err.to_string(), DOWNLOAD_CANCELLED_MESSAGE);
+        assert!(!destination.exists());
+        assert!(!dir.join("cancelled.bin.part").exists());
+
+        let pre_cancelled = AtomicBool::new(true);
+        let err = download_file_cancellable(
+            &client,
+            "http://127.0.0.1:1/unused",
+            &destination,
+            &pre_cancelled,
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), DOWNLOAD_CANCELLED_MESSAGE);
         let _ = fs::remove_dir_all(&dir);
     }
 }

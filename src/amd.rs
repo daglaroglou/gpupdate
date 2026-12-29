@@ -32,11 +32,7 @@ struct CoveoProduct {
 
 /// Download AMD's drivers page and parse the product catalog embedded in it.
 pub fn fetch_catalog(client: &reqwest::blocking::Client) -> AppResult<Vec<AmdCatalogEntry>> {
-    let response = client
-        .get(AMD_DRIVERS_PAGE_URL)
-        .send()?
-        .error_for_status()?;
-    let html = response.text()?;
+    let html = crate::cache::get_text(client, AMD_DRIVERS_PAGE_URL)?;
     parse_catalog(&html)
 }
 
@@ -93,11 +89,7 @@ pub fn lookup_latest_driver(
         })?;
     let product_url = resolve_url(AMD_BASE_URL, &product.url);
 
-    let page_html = client
-        .get(&product_url)
-        .send()?
-        .error_for_status()?
-        .text()?;
+    let page_html = crate::cache::get_text(client, &product_url)?;
     let page = parse_product_page(&page_html, &product_url)?;
 
     let release_notes_url = page.release_notes_url.clone().ok_or_else(|| {
@@ -106,11 +98,7 @@ pub fn lookup_latest_driver(
             product.title
         ))
     })?;
-    let notes_html = client
-        .get(&release_notes_url)
-        .send()?
-        .error_for_status()?
-        .text()?;
+    let notes_html = crate::cache::get_text(client, &release_notes_url)?;
     let notes_text = html_document_to_text(&notes_html);
     let version = parse_release_notes_version(&notes_text).ok_or_else(|| {
         AppError::msg(format!(

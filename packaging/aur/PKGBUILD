@@ -1,0 +1,21 @@
+# Maintainer: daglaroglou
+pkgname=gpupdate-bin
+_pkgname=gpupdate
+pkgver=0.4.0
+pkgrel=1
+pkgdesc="Check for, download, and install GPU driver updates"
+arch=('x86_64' 'aarch64')
+url="https://github.com/daglaroglou/gpupdate"
+license=('custom')
+depends=('glibc' 'gcc-libs')
+provides=("$_pkgname")
+conflicts=("$_pkgname")
+options=('!strip')
+source_x86_64=("gpupdate-linux-x86_64::${url}/releases/download/v${pkgver}/gpupdate-linux-x86_64")
+source_aarch64=("gpupdate-linux-aarch64::${url}/releases/download/v${pkgver}/gpupdate-linux-aarch64")
+sha256sums_x86_64=('0000000000000000000000000000000000000000000000000000000000000000')
+sha256sums_aarch64=('0000000000000000000000000000000000000000000000000000000000000000')
+
+package() {
+  install -Dm755 "${srcdir}/gpupdate-linux-${CARCH}" "${pkgdir}/usr/bin/gpupdate"
+}
