@@ -101,9 +101,9 @@ scoop install gpupdate
 
 On Windows, the operating system includes a built-in `gpupdate` command for
 Group Policy, which takes precedence over the package on `PATH`. The Scoop
-manifest also installs a `gpupdate-driver` alias; use `gpupdate-driver check`
-or `gpupdate-driver ui` (or invoke the full path under Scoop's `shims`
-directory). The winget package exposes the same `gpupdate-driver` command.
+manifest also installs a `gpupdater` alias; use `gpupdater check`
+or `gpupdater ui` (or invoke the full path under Scoop's `shims`
+directory). The winget package exposes the same `gpupdater` command.
 
 The manifests are kept in sync with the published release version, download URLs, and SHA-256 hashes. After publishing a new GitHub Release, download the four release binaries into a directory and run:
 

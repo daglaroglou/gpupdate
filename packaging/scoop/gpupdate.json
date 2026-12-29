@@ -17,7 +17,7 @@
     "gpupdate.exe",
     [
       "gpupdate.exe",
-      "gpupdate-driver"
+      "gpupdater"
     ]
   ],
   "checkver": {

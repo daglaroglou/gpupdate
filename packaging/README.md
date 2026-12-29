@@ -62,7 +62,7 @@ scoop install gpupdate
 ```
 
 On Windows, the built-in Group Policy `gpupdate` command shadows the package on
-`PATH`, so the manifest exposes a `gpupdate-driver` alias (the winget manifest
+`PATH`, so the manifest exposes a `gpupdater` alias (the winget manifest
 does the same).
 
 The bucket contains `bucket/gpupdate.json` (a copy of
